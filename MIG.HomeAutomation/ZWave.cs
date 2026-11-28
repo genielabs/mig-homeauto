@@ -22,9 +22,12 @@
  */
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 
 using MIG.Config;
 using MIG.Interfaces.HomeAutomation.Commons;
@@ -119,7 +122,14 @@ namespace MIG.Interfaces.HomeAutomation
             Db_Update,
             Db_GetDevice,
             Notification_SupportedGet,
-            Notification_EventSupportedGet
+            Notification_EventSupportedGet,
+            Powerlevel_Get,
+            ZWavePlusInfo_Get,
+            AssociationGroup_GetName,
+            AssociationGroup_GetInfo,
+            AssociationGroup_GetCommandList,
+            MultiChannelAssociation_GetGroupCount,
+            MultiChannelAssociation_Get
         }
 
         // Z-Wave specific events
@@ -147,6 +157,12 @@ namespace MIG.Interfaces.HomeAutomation
             = "ZWaveNode.ManufacturerSpecific";
         const string EventPath_VersionReport
             = "ZWaveNode.VersionReport";
+        const string PlusInfoReport = "ZWaveNode.ZWavePlusInfo.Report";
+        const string GroupNameReport = "ZWaveNode.AssociationGroup.Name";
+        const string GroupInfoReport = "ZWaveNode.AssociationGroup.Info";
+        const string GroupCommandsReport = "ZWaveNode.AssociationGroup.CommandList";
+        const string MultiChannelCount = "ZWaveNode.MultiChannelAssociation.GroupCount";
+        const string MultiChannelGroup = "ZWaveNode.MultiChannelAssociation.Group";
 
         #endregion
 
@@ -157,6 +173,8 @@ namespace MIG.Interfaces.HomeAutomation
         private const int DelayBetweenAttempts = 500;
         
         private ZWaveController controller;
+        private readonly ConcurrentDictionary<string, Lazy<ResponseText>> pendingNodeReads =
+            new ConcurrentDictionary<string, Lazy<ResponseText>>();
 
         private byte lastRemovedNode;
         private byte lastAddedNode;
@@ -272,13 +290,25 @@ namespace MIG.Interfaces.HomeAutomation
             string nodeId = request.Address;
             Commands command;
             Enum.TryParse(request.Command.Replace(".", "_"), out command);
-            ZWaveNode node = null;
-
-            byte nodeNumber = 0;
-            if (byte.TryParse(nodeId, out nodeNumber))
+            bool numericAddress = byte.TryParse(nodeId, out byte nodeNumber);
+            ZWaveNode node = nodeNumber > 0 ? controller.GetNode(nodeNumber) : null;
+            switch (command)
             {
-                if (nodeNumber > 0)
-                    node = controller.GetNode(nodeNumber);
+                case Commands.ZWavePlusInfo_Get:
+                    return ReadNodeReport(node, PlusInfoReport, () => ZWavePlusInfo.Get(node));
+                case Commands.MultiChannelAssociation_GetGroupCount:
+                    return ReadNodeReport(node, MultiChannelCount, () => MultiChannelAssociation.GetGroupCount(node));
+                case Commands.AssociationGroup_GetName:
+                    return ReadGroupReport(node, request, GroupNameReport, AssociationGroupInformation.GetName);
+                case Commands.AssociationGroup_GetInfo:
+                    return ReadGroupReport(node, request, GroupInfoReport, AssociationGroupInformation.GetInfo);
+                case Commands.AssociationGroup_GetCommandList:
+                    return ReadGroupReport(node, request, GroupCommandsReport, AssociationGroupInformation.GetCommandList);
+                case Commands.MultiChannelAssociation_Get:
+                    return ReadGroupReport(node, request, MultiChannelGroup, MultiChannelAssociation.Get);
+            }
+            if (numericAddress)
+            {
                 switch (command)
                 {
 
@@ -376,6 +406,11 @@ namespace MIG.Interfaces.HomeAutomation
                         eventValue = level.ToString(CultureInfo.InvariantCulture);
                         SwitchMultilevel.Set(node, (byte)level);
                     }
+                    break;
+
+                case Commands.Powerlevel_Get:
+                    if (node == null) return new ResponseText("ERR_NODE_NOT_FOUND");
+                    returnValue = GetResponseValue(nodeNumber, "ZWaveNode.Powerlevel.Report", () => Powerlevel.Get(node));
                     break;
 
                 case Commands.SwitchMultilevel_Get:
@@ -1156,6 +1191,53 @@ namespace MIG.Interfaces.HomeAutomation
                         }
                         break;
 
+                    case EventParameter.Hail:
+                        eventPath = "ZWaveNode.Hail";
+                        break;
+                    case EventParameter.DeviceResetLocally:
+                        eventPath = "ZWaveNode.DeviceResetLocally";
+                        break;
+                    case EventParameter.PowerlevelReport:
+                        eventPath = "ZWaveNode.Powerlevel.Report";
+                        eventValue = Newtonsoft.Json.JsonConvert.SerializeObject(eventValue);
+                        break;
+                    case EventParameter.ZWavePlusInfoReport:
+                        eventPath = GetIndexedParameterPath(PlusInfoReport, eventData.Instance);
+                        eventValue = Newtonsoft.Json.JsonConvert.SerializeObject(eventValue);
+                        break;
+                    case EventParameter.AssociationGroupNameReport:
+                        var name = (AssociationGroupNameReport)eventValue;
+                        eventPath = GetIndexedParameterPath(GroupNameReport + "." + name.GroupId, eventData.Instance);
+                        eventValue = name.Name;
+                        break;
+                    case EventParameter.AssociationGroupInfoReport:
+                        var info = (AssociationGroupInfoReport)eventValue;
+                        foreach (var group in info.Groups)
+                        {
+                            string path = GetIndexedParameterPath(GroupInfoReport + "." + group.GroupId, eventData.Instance);
+                            string json = Newtonsoft.Json.JsonConvert.SerializeObject(new {
+                                group.GroupId, group.Mode, group.Profile, group.EventCode, info.DynamicInfo
+                            });
+                            OnInterfacePropertyChanged(this.GetDomain(), eventData.Node.Id.ToString(), "ZWave Node", path, json);
+                        }
+                        eventData = eventData.NestedEvent;
+                        continue;
+                    case EventParameter.AssociationGroupCommandListReport:
+                        var commandList = (AssociationGroupCommandListReport)eventValue;
+                        eventPath = GetIndexedParameterPath(GroupCommandsReport + "." + commandList.GroupId, eventData.Instance);
+                        eventValue = Newtonsoft.Json.JsonConvert.SerializeObject(commandList);
+                        break;
+                    case EventParameter.MultiChannelAssociationGroupCount:
+                        eventPath = GetIndexedParameterPath(MultiChannelCount, eventData.Instance);
+                        break;
+                    case EventParameter.MultiChannelAssociationReport:
+                        var associations = (MultiChannelAssociationReport)eventValue;
+                        eventPath = GetIndexedParameterPath(MultiChannelGroup + "." + associations.GroupId, eventData.Instance);
+                        eventValue = Newtonsoft.Json.JsonConvert.SerializeObject(new {
+                            associations.GroupId, associations.MaxNodes,
+                            Nodes = associations.Nodes.Select(id => (int)id), associations.Endpoints
+                        });
+                        break;
                     case EventParameter.CentralSceneNotification:
                         eventPath = "ZWaveNode.CentralScene.Notification";
                         if (eventValue is CentralSceneValue)
@@ -1191,31 +1273,47 @@ namespace MIG.Interfaces.HomeAutomation
             }
         }
 
-        private ResponseText GetResponseValue(byte nodeNumber, string eventPath)
+        private ResponseText ReadGroupReport(ZWaveNode node, MigInterfaceCommand request, string path,
+            Func<ZWaveNode, byte, ZWaveMessage> send)
         {
-            ResponseText returnValue = new ResponseText("ERR_TIMEOUT");
+            if (!byte.TryParse(request.GetOption(0), NumberStyles.None, CultureInfo.InvariantCulture, out byte group) || group == 0)
+                return new ResponseText("ERR_INVALID_GROUP");
+            return ReadNodeReport(node, path + "." + group, () => send(node, group));
+        }
+
+        private ResponseText ReadNodeReport(ZWaveNode node, string path, Action send)
+        {
+            if (node == null) return new ResponseText("ERR_NODE_NOT_FOUND");
+            // Sending a second Get can restart a fragmented association report.
+            string key = node.Id + "/" + path;
+            return pendingNodeReads.GetOrAdd(key, k => new Lazy<ResponseText>(() =>
+            {
+                try { return GetResponseValue(node.Id, path, send); }
+                finally { pendingNodeReads.TryRemove(k, out _); }
+            })).Value;
+        }
+
+        private ResponseText GetResponseValue(byte nodeNumber, string eventPath, Action request = null)
+        {
+            var reply = new TaskCompletionSource<string>();
             InterfacePropertyChangedEventHandler eventHandler = (sender, property) =>
             {
                 if (property.EventData.Source == nodeNumber.ToString() && property.EventData.Property == eventPath)
                 {
-                    returnValue = new ResponseText(property.EventData.Value.ToString());
+                    reply.TrySetResult(property.EventData.Value.ToString());
                 }
             };
             InterfacePropertyChanged += eventHandler;
-            Thread t = new Thread(() =>
+            try
             {
-                int timeout = 0;
-                int delay = 100;
-                while (returnValue.ResponseValue == "ERR_TIMEOUT" && timeout < ZWaveMessage.SendMessageTimeoutMs / delay)
-                {
-                    Thread.Sleep(delay);
-                    timeout++;
-                }
-            });
-            t.Start();
-            t.Join(ZWaveMessage.SendMessageTimeoutMs);
-            InterfacePropertyChanged -= eventHandler;
-            return returnValue;
+                request?.Invoke();
+                return new ResponseText(reply.Task.Wait(ZWaveMessage.SendMessageTimeoutMs)
+                    ? reply.Task.Result : "ERR_TIMEOUT");
+            }
+            finally
+            {
+                InterfacePropertyChanged -= eventHandler;
+            }
         }
 
         private string GetIndexedParameterPath(string basePath, int parameterId)
@@ -1263,12 +1361,13 @@ namespace MIG.Interfaces.HomeAutomation
 
         protected virtual void OnInterfacePropertyChanged(string domain, string source, string description, string propertyPath, object propertyValue)
         {
-            if (InterfacePropertyChanged != null)
+            var subscribers = InterfacePropertyChanged;
+            if (subscribers != null)
             {
                 var args = new InterfacePropertyChangedEventArgs(domain, source, description, propertyPath, propertyValue);
                 new Thread(() =>
                 {
-                    InterfacePropertyChanged(this, args);
+                    subscribers(this, args);
                 }).Start();
             }
         }

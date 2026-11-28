@@ -26,6 +26,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
@@ -45,6 +46,7 @@ using ZigBeeNet.Tranport.SerialPort;
 using ZigBeeNet.Transaction;
 using ZigBeeNet.Transport;
 using ZigBeeNet.Util;
+using ZigBeeNet.ZCL;
 using ZigBeeNet.ZCL.Clusters;
 using ZigBeeNet.ZCL.Clusters.ColorControl;
 using ZigBeeNet.ZCL.Clusters.General;
@@ -52,7 +54,9 @@ using ZigBeeNet.ZCL.Clusters.IasZone;
 using ZigBeeNet.ZCL.Clusters.Identify;
 using ZigBeeNet.ZCL.Clusters.LevelControl;
 using ZigBeeNet.ZCL.Clusters.OnOff;
+using ZigBeeNet.ZCL.Clusters.Scenes;
 using ZigBeeNet.ZDO.Command;
+using ZigBeeNet.ZDO;
 using ZigBeeNet.ZDO.Field;
 
 namespace MIG.Interfaces.HomeAutomation
@@ -101,7 +105,15 @@ namespace MIG.Interfaces.HomeAutomation
             DoorLock_Set,
             DoorLock_Get,
             Binding_Get,
-            Binding_Ensure
+            Binding_Ensure,
+            Battery_Get,
+            Meter_Get,
+            Reporting_Configure,
+            Control_ColorTemperature,
+            Color_Get,
+            Color_Reporting,
+            Binding_List,
+            Binding_Remove
         }
 
         // ZigBee specific events
@@ -139,6 +151,9 @@ namespace MIG.Interfaces.HomeAutomation
         private readonly object inclusionLock = new object();
         private Inclusion pendingInclusion;
         private readonly SemaphoreSlim bindingLock = new SemaphoreSlim(1);
+        private readonly ConditionalWeakTable<ZclCluster, ZigBeeMeasurements> measurements =
+            new ConditionalWeakTable<ZclCluster, ZigBeeMeasurements>();
+        private readonly ConditionalWeakTable<ZclCluster, ZigBeeColor> colors = new ConditionalWeakTable<ZclCluster, ZigBeeColor>();
         private string lastRemovedNode;
         private const string ZigBeeModulesDb = "zigbee_modules.xml";
 
@@ -195,18 +210,38 @@ namespace MIG.Interfaces.HomeAutomation
 
             Commands command;
             Enum.TryParse(request.Command.Replace(".", "_"), out command);
-            if (command == Commands.Binding_Get || command == Commands.Binding_Ensure)
+            if (command == Commands.Binding_List || command == Commands.Binding_Remove)
+            {
+                if (!ZigBeeBinding.ValidIeee(request.Address))
+                    return new ResponseStatus(Status.Error, "Expected device IEEE address.");
+                UnbindRequest removal = null;
+                if (command == Commands.Binding_Remove && (removal = ZigBeeBinding.ParseRemoval(request)) == null)
+                    return new ResponseStatus(Status.Error, "Expected source IEEE, endpoint, cluster, destination mode and exact destination.");
+                return DeviceBindingTable(networkManager, new IeeeAddress(request.Address), removal).GetAwaiter().GetResult();
+            }
+            if (command == Commands.Binding_Get || command == Commands.Binding_Ensure || command == Commands.Reporting_Configure)
             {
                 if (request.Address.Length != 16 || !ulong.TryParse(request.Address, NumberStyles.AllowHexSpecifier,
                         CultureInfo.InvariantCulture, out _) ||
                     !byte.TryParse(request.GetOption(0), NumberStyles.None, CultureInfo.InvariantCulture, out var ep) ||
                     ep < 1 || ep > 240 || !ZigBeeBinding.TryParseCluster(request.GetOption(1), out var clusterId))
-                    return new ResponseStatus(Status.Error, "Expected device IEEE address, endpoint (1-240) and cluster (0x0006 or 0x0008).");
+                    return new ResponseStatus(Status.Error, "Expected device IEEE address, endpoint (1-240) and cluster (0x0001, 0x0005, 0x0006, 0x0008 or 0x0B04).");
+                (ushort Min, ushort Max, short Change)? reporting = null;
+                if (command == Commands.Reporting_Configure)
+                {
+                    if (!ZigBeeBinding.TryParseId(request.GetOption(2), out var attribute) ||
+                        !ZigBeeBinding.SupportsReporting(clusterId, attribute) ||
+                        !ushort.TryParse(request.GetOption(3), NumberStyles.None, CultureInfo.InvariantCulture, out var min) ||
+                        !ushort.TryParse(request.GetOption(4), NumberStyles.None, CultureInfo.InvariantCulture, out var max) ||
+                        !short.TryParse(request.GetOption(5), NumberStyles.None, CultureInfo.InvariantCulture, out var change))
+                        return new ResponseStatus(Status.Error, "Expected BatteryPercentageRemaining or ActivePower attribute, minimum and maximum seconds and raw change.");
+                    reporting = (min, max, change);
+                }
                 var manager = networkManager;
                 var target = manager?.GetNode(new IeeeAddress(request.Address));
                 if (target == null || target.NetworkAddress == 0)
                     return new ResponseStatus(Status.Error, "Unknown ZigBee device.");
-                return InspectBinding(manager, target, ep, clusterId, command == Commands.Binding_Ensure).GetAwaiter().GetResult();
+                return InspectBinding(manager, target, ep, clusterId, command == Commands.Binding_Ensure, reporting).GetAwaiter().GetResult();
             }
             var node = networkManager.GetNode(new IeeeAddress(request.Address));
             
@@ -270,6 +305,21 @@ namespace MIG.Interfaces.HomeAutomation
             {
                 return new ResponseStatus(Status.Error, "Could not get node instance.");
             }
+            if (command == Commands.Battery_Get || command == Commands.Meter_Get)
+                return ReadMeasurements(node, command).GetAwaiter().GetResult();
+            if (command == Commands.Control_ColorTemperature || command == Commands.Color_Get || command == Commands.Color_Reporting)
+            {
+                bool set = command == Commands.Control_ColorTemperature;
+                int kelvin = 0;
+                if (set && (!int.TryParse(request.GetOption(0), NumberStyles.None, CultureInfo.InvariantCulture, out kelvin) || kelvin <= 0))
+                    return new ResponseStatus(Status.Error, "Expected color temperature in kelvin.");
+                string ep = request.GetOption(set ? 1 : 0);
+                byte endpointId = 0;
+                if (!string.IsNullOrEmpty(ep) && (!byte.TryParse(ep, out endpointId) || endpointId < 1 || endpointId > 240))
+                    return new ResponseStatus(Status.Error, "Invalid endpoint.");
+                try { return ColorCommand(node, command, kelvin, endpointId).GetAwaiter().GetResult(); }
+                catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
+            }
             if (command == Commands.Basic_Get)
             {
                 try
@@ -295,12 +345,18 @@ namespace MIG.Interfaces.HomeAutomation
                 case Commands.Control_ColorHsb: requiredCluster = ZclColorControlCluster.CLUSTER_ID; break;
             }
             if (requiredCluster >= 0)
-                endpoint = node.GetEndpoints().FirstOrDefault(e => e.GetInputClusterIds().Contains(requiredCluster));
+                endpoint = CommandEndpoint(node, requiredCluster);
             if (endpoint == null)
             {
                 return new ResponseStatus(Status.Error, "Could not determine node endpoint address.");
             }
             ZigBeeEndpointAddress endpointAddress = endpoint.GetEndpointAddress();
+            var cluster = LightStateCluster(node, endpoint);
+            if (requiredCluster >= 0 && cluster != null)
+            {
+                try { return ControlColorLight(node, endpoint, cluster, nodeData, command, request).GetAwaiter().GetResult(); }
+                catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
+            }
 
             switch (command)
             {
@@ -331,47 +387,13 @@ namespace MIG.Interfaces.HomeAutomation
                 case Commands.Control_Level:
                     var level = int.Parse(request.GetOption(0));
                     nodeData.SetLevelWithOnOff(level / 100D);
-                    SetLevel(endpointAddress, level, nodeData.Transition);
+                    SetLevel(endpointAddress, level / 100d, nodeData.Transition);
                     eventValue = nodeData.Level.ToString(CultureInfo.InvariantCulture);
                     raiseEvent = true;
                     break;
 
-                case Commands.Control_ColorHsb:
-                    string color = request.GetOption(0);
-                    string[] values = color.Split(',');
-                    ushort transition = 4; // 400ms default transition
-                    if (values.Length > 3)
-                    {
-                        transition = (ushort)(double.Parse(values[3], CultureInfo.InvariantCulture) * 10);
-                    }
-                    nodeData.Transition = transition;
-                    double brightness = double.Parse(values[2], CultureInfo.InvariantCulture);
-                    if (nodeData.Level != brightness)
-                    {
-                        nodeData.SetLevelWithOnOff(brightness);
-                        SetLevel(endpointAddress, (int)(brightness * 100), transition);
-                    }
-                    SetColorHsb
-                    (
-                        endpointAddress,
-                        double.Parse(values[0], CultureInfo.InvariantCulture) * 360,
-                        double.Parse(values[1], CultureInfo.InvariantCulture),
-                        brightness, // status.level
-                        transition
-                    );
-                    OnInterfacePropertyChanged(
-                        this.GetDomain(),
-                        node.IeeeAddress.ToString(),
-                        "ZigBee Node",
-                        eventParameter, // Status.Level
-                        brightness.ToString(CultureInfo.InvariantCulture)
-                    );
-                    eventParameter = ModuleEvents.Status_ColorHsb;
-                    eventValue = color;
-                    raiseEvent = true;
-                    break;
                 case Commands.NodeInfo_Get:
-                    QueryNodeData(node);
+                    _ = RefreshNodeInfo(node, nodeData);
                     break;
                 default:
                     returnValue = new ResponseStatus(Status.Error, "Command not understood.");
@@ -430,7 +452,7 @@ namespace MIG.Interfaces.HomeAutomation
             }
             networkManager = transportTransmit is ZigbeeDongleConBee conBee
                 ? new ConBeeNetworkManager(conBee)
-                : new ZigBeeNetworkManager(transportTransmit);
+                : new ZigBeeNetworkManager(new ZigBeeIasTransport(transportTransmit));
 
             var dataStore = new JsonNetworkDataStore(GetDbFullPath());
             networkManager.SetNetworkDataStore(dataStore);
@@ -450,6 +472,9 @@ namespace MIG.Interfaces.HomeAutomation
             networkManager.AddSupportedClientCluster(ZclOnOffCluster.CLUSTER_ID);
             networkManager.AddSupportedClientCluster(ZclLevelControlCluster.CLUSTER_ID);
             networkManager.AddSupportedClientCluster(ZclColorControlCluster.CLUSTER_ID);
+            networkManager.AddSupportedClientCluster(ZclPowerConfigurationCluster.CLUSTER_ID);
+            networkManager.AddSupportedClientCluster(ZclElectricalMeasurementCluster.CLUSTER_ID);
+            networkManager.AddSupportedClientCluster(ZclMeteringCluster.CLUSTER_ID);
             networkManager.AddExtension(new ZigBeeBasicServerExtension());
             networkManager.AddExtension(new ZigBeeIasCieExtension());
 
@@ -555,20 +580,47 @@ namespace MIG.Interfaces.HomeAutomation
                     lock (inclusionLock) pendingInclusion = null;
                 }
             }
-            if (added != null) _ = Task.Run(() => ConfigureIncludedLoad(manager, added));
+            if (added != null) _ = Task.Run(() => ConfigureIncludedNode(manager, added));
             return new ResponseStatus(Status.Ok, added?.IeeeAddress.ToString() ?? "");
         }
 
-        private async Task ConfigureIncludedLoad(ZigBeeNetworkManager manager, ZigBeeNode node)
+        private async Task ConfigureIncludedNode(ZigBeeNetworkManager manager, ZigBeeNode node)
         {
             try
             {
-                foreach (var ep in node.GetEndpoints().Where(e => ZigBeeBinding.IsLoadEndpoint(e.ProfileId, e.DeviceId)))
+                foreach (var ep in node.GetEndpoints())
                 {
-                    foreach (var cluster in ep.GetInputClusterIds().Where(id => id == ZclOnOffCluster.CLUSTER_ID || id == ZclLevelControlCluster.CLUSTER_ID))
+                    bool load = ZigBeeBinding.IsLoadEndpoint(ep.ProfileId, ep.DeviceId);
+                    foreach (var cluster in ep.GetInputClusterIds())
                     {
                         if (networkManager != manager) return;
-                        var result = await InspectBinding(manager, node, ep.EndpointId, (ushort)cluster, true).ConfigureAwait(false);
+                        if (cluster == ZclElectricalMeasurementCluster.CLUSTER_ID || cluster == ZclPowerConfigurationCluster.CLUSTER_ID)
+                        {
+                            bool battery = cluster == ZclPowerConfigurationCluster.CLUSTER_ID;
+                            ushort attribute = battery ? ZclPowerConfigurationCluster.ATTR_BATTERYPERCENTAGEREMAINING : ZclElectricalMeasurementCluster.ATTR_ACTIVEPOWER;
+                            var result = await InspectBinding(manager, node, ep.EndpointId, (ushort)cluster, true,
+                                battery ? ZigBeeBinding.DefaultBatteryReporting : ZigBeeBinding.DefaultPowerReporting).ConfigureAwait(false);
+                            if (manager == networkManager)
+                                RouteEvent(node, "ZigBee reporting", $"ZigBeeNode.Reporting.{ep.EndpointId}.{cluster:X4}.{attribute:X4}.Configuration",
+                                    result is ZigBeeBinding measurement ? measurement.Reporting : result.Message);
+                        }
+                        else if (cluster == ZclColorControlCluster.CLUSTER_ID && ep.EndpointId <= 240)
+                        {
+                            string outcome;
+                            try { outcome = (await ColorCommand(node, Commands.Color_Reporting, 0, ep.EndpointId).ConfigureAwait(false)).Message; }
+                            catch (Exception e) { outcome = e.Message; }
+                            if (manager == networkManager)
+                                RouteEvent(node, "ZigBee reporting", $"ZigBeeNode.Reporting.{ep.EndpointId}.0300.Configuration", outcome);
+                        }
+                    }
+
+                    foreach (var cluster in ZigBeeBinding.RemoteCommandClusters)
+                    {
+                        bool reportLoad = load && cluster != ZclScenesCluster.CLUSTER_ID && ep.GetInputCluster(cluster) != null;
+                        if (!reportLoad && !ZigBeeBinding.IsRemoteCommandCluster(ep, cluster)) continue;
+                        if (networkManager != manager) return;
+                        var result = await InspectBinding(manager, node, ep.EndpointId, cluster, true,
+                            fromOutput: !reportLoad).ConfigureAwait(false);
                         if (manager == networkManager)
                             RouteEvent(node, "ZigBee binding", $"ZigBeeNode.Binding.{ep.EndpointId}.{cluster:X4}",
                                 result is ZigBeeBinding binding ? binding.Outcome : result.Message);
@@ -578,7 +630,48 @@ namespace MIG.Interfaces.HomeAutomation
             catch (Exception e) { MigService.Log.Debug($"ZigBee inclusion binding: {e.Message}"); }
         }
 
-        private async Task<ResponseStatus> InspectBinding(ZigBeeNetworkManager manager, ZigBeeNode node, byte ep, ushort cluster, bool ensure)
+        private async Task<ResponseStatus> DeviceBindingTable(ZigBeeNetworkManager manager, IeeeAddress address, UnbindRequest removal)
+        {
+            await bindingLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var node = manager?.GetNode(address);
+                var coordinator = manager?.GetNode(0);
+                if (manager != networkManager || node == null || node.NetworkAddress == 0 || coordinator == null)
+                    return new ResponseStatus(Status.Error, "Device or coordinator unavailable.");
+                var entries = await ZigBeeBinding.ReadTable(index => ZigBeeBinding.ReadPage(node, index)).ConfigureAwait(false);
+                if (manager != networkManager || manager.GetNode(address) != node)
+                    return new ResponseStatus(Status.Error, "Device or coordinator unavailable.");
+                if (removal != null && entries.Any(entry => ZigBeeBinding.MatchesRemoval(entry, removal)))
+                {
+                    removal.DestinationAddress = new ZigBeeEndpointAddress(node.NetworkAddress);
+                    var result = await node.SendTransaction(removal, removal).ConfigureAwait(false);
+                    if (!(result?.Response is UnbindResponse reply) || (reply.Status != ZdoStatus.SUCCESS && reply.Status != ZdoStatus.NO_ENTRY))
+                        return new ResponseStatus(Status.Error, $"Unbind failed: {result?.Response?.ToString() ?? "no response"}");
+                    entries = await ZigBeeBinding.ReadTable(index => ZigBeeBinding.ReadPage(node, index)).ConfigureAwait(false);
+                    if (manager != networkManager || manager.GetNode(address) != node)
+                        return new ResponseStatus(Status.Error, "Device or coordinator unavailable.");
+                    if (entries.Any(entry => ZigBeeBinding.MatchesRemoval(entry, removal)))
+                        return new ResponseStatus(Status.Error, "Binding still present after unbind.");
+                }
+                var table = new ZigBeeBindingList(coordinator.IeeeAddress, entries);
+                if (removal != null && removal.SrcAddress.Equals(address) && removal.DstAddrMode == 3 &&
+                    removal.DstAddress.Equals(coordinator.IeeeAddress) && removal.DstEndpoint == 1)
+                {
+                    var absent = new { Endpoint = removal.SrcEndpoint, Cluster = removal.BindCluster,
+                        Attribute = ZigBeeBinding.ReportingAttribute(removal.BindCluster), Bound = false,
+                        Outcome = "Absent", table.VerifiedAt };
+                    RouteEvent(node, "ZigBee binding", $"ZigBeeNode.Binding.{removal.SrcEndpoint}.{removal.BindCluster:X4}.LastVerified",
+                        Newtonsoft.Json.JsonConvert.SerializeObject(absent));
+                }
+                return table;
+            }
+            catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
+            finally { bindingLock.Release(); }
+        }
+
+        private async Task<ResponseStatus> InspectBinding(ZigBeeNetworkManager manager, ZigBeeNode node, byte ep, ushort cluster, bool ensure,
+            (ushort Min, ushort Max, short Change)? reporting = null, bool fromOutput = false)
         {
             await bindingLock.WaitAsync().ConfigureAwait(false);
             try
@@ -586,11 +679,29 @@ namespace MIG.Interfaces.HomeAutomation
                 var coord = manager.GetNode(0);
                 if (manager != networkManager || coord == null || manager.GetNode(node.IeeeAddress) != node)
                     return new ResponseStatus(Status.Error, "Device or coordinator unavailable.");
-                var binding = new ZigBeeBinding(node, ep, cluster, coord.IeeeAddress);
-                await binding.Inspect(ensure).ConfigureAwait(false);
+                var binding = new ZigBeeBinding(node, ep, cluster, coord.IeeeAddress, fromOutput);
+                if (reporting.HasValue)
+                {
+                    var config = reporting.Value;
+                    await binding.ConfigureReporting(config.Min, config.Max, config.Change, ensure).ConfigureAwait(false);
+                }
+                else await binding.Inspect(ensure).ConfigureAwait(false);
+                // Unsupported battery attributes may return before the binding table was read.
+                if (binding.Outcome != null && manager == networkManager && manager.GetNode(node.IeeeAddress) == node)
+                {
+                    binding.VerifiedAt = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                    RouteEvent(node, "ZigBee binding", $"ZigBeeNode.Binding.{ep}.{cluster:X4}.LastVerified",
+                        Newtonsoft.Json.JsonConvert.SerializeObject(binding));
+                }
                 return binding;
             }
-            catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
+            catch (Exception e)
+            {
+                if (manager == networkManager && manager.GetNode(node.IeeeAddress) == node)
+                    RouteEvent(node, "ZigBee binding", $"ZigBeeNode.Binding.{ep}.{cluster:X4}.LastFailure",
+                        Newtonsoft.Json.JsonConvert.SerializeObject(new { At = DateTime.UtcNow, e.Message }));
+                return new ResponseStatus(Status.Error, e.Message);
+            }
             finally { bindingLock.Release(); }
         }
 
@@ -618,26 +729,13 @@ namespace MIG.Interfaces.HomeAutomation
                         modules.Add(module);
                     }
                 }
-                if (module.CustomData.Type == ModuleTypes.Generic || String.IsNullOrEmpty(module.CustomData.ManufacturerName) || String.IsNullOrEmpty(module.CustomData.ModelIdentifier))
+                var data = (ZigBeeNodeData)module.CustomData;
+                if (!data.DetectedType.HasValue || data.Type == ModuleTypes.Generic ||
+                    String.IsNullOrEmpty(data.ManufacturerName) || String.IsNullOrEmpty(data.ModelIdentifier))
                 {
                     ControllerEvent("Controller.Status", "Added node " + node.IeeeAddress);
                     // get manufacturer name and model identifier
-                    var t = new Thread(() =>
-                    {
-                        try
-                        {
-                            QueryNodeData(node)
-                                .Wait();
-                        }
-                        catch (Exception e)
-                        {
-                            //Console.WriteLine(e);
-                        }
-
-                        OnInterfaceModulesChanged(this.GetDomain());
-                    });
-                    t.Start();
-                    t.Join();
+                    RefreshNodeInfo(node, data, true).GetAwaiter().GetResult();
                 }
                 ObserveInclusion(node);
             }
@@ -775,18 +873,18 @@ namespace MIG.Interfaces.HomeAutomation
             Connect();
         }
 
-        private async Task SetLevel(ZigBeeEndpointAddress endpointAddress, int level, ushort transition)
+        private Task<CommandResult> SetLevel(ZigBeeEndpointAddress endpointAddress, double level, ushort transition)
         {
             var cmd = new MoveToLevelWithOnOffCommand()
             {
-                Level = (byte)(level*2.55D),
+                Level = (byte)Math.Round(Math.Max(0, Math.Min(1, level)) * 254),
                 TransitionTime = transition
             };
-            await networkManager.Send(endpointAddress, cmd);
+            return networkManager.Send(endpointAddress, cmd);
         }
-        private async Task SetColorHsb(ZigBeeEndpointAddress endpointAddress, double h, double s, double v, ushort transition)
+        private Task<CommandResult> SetColorHsb(ZigBeeEndpointAddress endpointAddress, double h, double s, ushort transition)
         {
-            var rgb = ColorHelper.HSVToRGB(new ColorHelper.HSV(h, s, v));
+            var rgb = ColorHelper.HSVToRGB(new ColorHelper.HSV(h, s, 1));
             CieColor xyY = ColorConverter.RgbToCie(rgb.R, rgb.G, rgb.B);
             MoveToColorCommand cmd = new MoveToColorCommand()
             {
@@ -794,62 +892,198 @@ namespace MIG.Interfaces.HomeAutomation
                 ColorY = xyY.Y,
                 TransitionTime = transition
             };
-            await networkManager.Send(endpointAddress, cmd);
+            return networkManager.Send(endpointAddress, cmd);
         }
 
-        private async Task QueryNodeData(ZigBeeNode node)
+        private static ZigBeeEndpoint PrimaryColorEndpoint(ZigBeeNode node) =>
+            node.GetEndpoints().Where(ep => ep.EndpointId <= 240 && ep.GetInputCluster(ZclColorControlCluster.CLUSTER_ID) != null)
+                .OrderBy(ep => ep.EndpointId).FirstOrDefault();
+
+        private static ZigBeeEndpoint CommandEndpoint(ZigBeeNode node, int id)
+        {
+            var primary = PrimaryColorEndpoint(node);
+            return primary != null && primary.GetInputClusterIds().Contains(id) ? primary :
+                node.GetEndpoints().FirstOrDefault(ep => ep.GetInputClusterIds().Contains(id));
+        }
+
+        private static ZclCluster LightStateCluster(ZigBeeNode node, ZigBeeEndpoint ep)
+        {
+            var color = ep.GetInputCluster(ZclColorControlCluster.CLUSTER_ID);
+            if (color != null || PrimaryColorEndpoint(node) == null) return color;
+            // An auxiliary dimmer on a color node has its own suffixed level.
+            return ep.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) ?? ep.GetInputCluster(ZclOnOffCluster.CLUSTER_ID);
+        }
+
+        private void PublishColor(ZigBeeNode node, ZigBeeEndpoint ep, string key, object value)
+        {
+            bool primary = ep.EndpointId == PrimaryColorEndpoint(node)?.EndpointId;
+            if (primary && key == ModuleEvents.Status_Level &&
+                modules.Find(m => m.Address == node.IeeeAddress.ToString())?.CustomData is ZigBeeNodeData data)
+                data.SetLevelWithOnOff((double)value);
+            RouteEvent(node, "ZigBee Node", primary ? key : key + "." + ep.EndpointId, value);
+        }
+
+        private ZigBeeColor ColorFor(ZigBeeEndpoint ep, ZclCluster cluster) =>
+            colors.GetValue(cluster, c => new ZigBeeColor(ep));
+
+        private async Task<ResponseStatus> ControlColorLight(ZigBeeNode node, ZigBeeEndpoint ep, ZclCluster cluster,
+            ZigBeeNodeData data, Commands command, MigInterfaceCommand request)
+        {
+            var state = ColorFor(ep, cluster);
+            var address = ep.GetEndpointAddress();
+            ushort transition = 0;
+            CommandResult result;
+            switch (command)
+            {
+                case Commands.Control_On: result = await networkManager.Send(address, new OnCommand()).ConfigureAwait(false); break;
+                case Commands.Control_Off: result = await networkManager.Send(address, new OffCommand()).ConfigureAwait(false); break;
+                case Commands.Control_Toggle: result = await networkManager.Send(address, new ToggleCommand()).ConfigureAwait(false); break;
+                case Commands.Control_Level:
+                    if (!int.TryParse(request.GetOption(0), out int percent) || percent < 0 || percent > 100)
+                        return new ResponseStatus(Status.Error, "Expected a level between 0 and 100.");
+                    transition = data.Transition;
+                    result = await SetLevel(address, percent / 100d, transition).ConfigureAwait(false);
+                    break;
+                case Commands.Control_ColorHsb:
+                    var parts = request.GetOption(0).Split(',');
+                    if (parts.Length < 3 || parts.Length > 4) return new ResponseStatus(Status.Error, "Expected H,S,B[,transition].");
+                    var channels = parts.Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
+                    if (channels.Take(3).Any(v => !(v >= 0 && v <= 1)))
+                        return new ResponseStatus(Status.Error, "HSB channels must be between 0 and 1.");
+                    transition = channels.Length == 4 ? checked((ushort)(channels[3] * 10)) : (ushort)4;
+                    data.Transition = transition;
+                    if (ep.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) != null && !state.MatchesLevel(channels[2]))
+                    {
+                        var levelReply = await SetLevel(address, channels[2], transition).ConfigureAwait(false);
+                        if (levelReply?.Response is DefaultResponse levelError && levelError.StatusCode != ZclStatus.SUCCESS)
+                            return new ResponseStatus(Status.Error, levelError.StatusCode.ToString());
+                    }
+                    result = await SetColorHsb(address, channels[0] * 360, channels[1], transition).ConfigureAwait(false);
+                    break;
+                default: return new ResponseStatus(Status.Error, "Unsupported light command.");
+            }
+            // Keep long fades off the caller's thread. Reports during the transition still update HG.
+            _ = ReadAfterTransition();
+            return result?.Response is DefaultResponse reply && reply.StatusCode != ZclStatus.SUCCESS
+                ? new ResponseStatus(Status.Error, reply.StatusCode.ToString()) : new ResponseStatus(Status.Ok);
+
+            async Task ReadAfterTransition()
+            {
+                try
+                {
+                    if (transition > 0) await Task.Delay(transition * 100).ConfigureAwait(false);
+                    if (networkManager?.GetNode(node.IeeeAddress) != node) return;
+                    void Publish(string key, object value) => PublishColor(node, ep, key, value);
+                    await state.RefreshLevel(Publish, true, command != Commands.Control_ColorHsb).ConfigureAwait(false);
+                    if (command == Commands.Control_ColorHsb) await state.Read(cluster, false, Publish).ConfigureAwait(false);
+                }
+                catch (Exception e) { MigService.Log.Debug($"Could not refresh ZigBee light {address}: {e.Message}"); }
+            }
+        }
+
+        private async Task<ResponseStatus> ColorCommand(ZigBeeNode node, Commands command, int kelvin, byte endpointId)
+        {
+            var manager = networkManager;
+            foreach (var ep in node.GetEndpoints().Where(e => e.EndpointId <= 240 && (endpointId == 0 || e.EndpointId == endpointId))
+                         .OrderBy(e => e.EndpointId))
+            {
+                var cluster = ep.GetInputCluster(ZclColorControlCluster.CLUSTER_ID);
+                if (cluster == null) continue;
+                var color = ColorFor(ep, cluster);
+                void Publish(string key, object v) => PublishColor(node, ep, key, v);
+                if (command == Commands.Color_Get)
+                {
+                    await color.RefreshLevel(Publish, true).ConfigureAwait(false);
+                    return await color.Read(cluster, true, Publish).ConfigureAwait(false)
+                        ? new ResponseStatus(Status.Ok) : new ResponseStatus(Status.Error, "No current color received.");
+                }
+                if (!color.Capabilities.HasValue)
+                    await color.Read(cluster, true, Publish).ConfigureAwait(false);
+                ZigBeeDeviceRecognition.Classify(ep, color.Capabilities, out var support);
+                if (command == Commands.Color_Reporting)
+                {
+                    if (support != "Color" && support != "ColorTemperature" && support != "ColorAndTemperature") continue;
+                    await bindingLock.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        var coord = manager.GetNode(0);
+                        if (manager != networkManager || coord == null || manager.GetNode(node.IeeeAddress) != node)
+                            return new ResponseStatus(Status.Error, "Device or coordinator unavailable.");
+                        var binding = new ZigBeeBinding(node, ep.EndpointId, ZclColorControlCluster.CLUSTER_ID, coord.IeeeAddress);
+                        await binding.Inspect(true, false).ConfigureAwait(false);
+                        return await color.ConfigureReporting(cluster, support).ConfigureAwait(false);
+                    }
+                    catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
+                    finally { bindingLock.Release(); }
+                }
+                if (support != "ColorTemperature" && support != "ColorAndTemperature") continue;
+                if (!color.TryConvertKelvin(kelvin, out ushort mireds))
+                    return new ResponseStatus(Status.Error, "Color temperature outside the endpoint range.");
+                var result = await manager.Send(ep.GetEndpointAddress(), new MoveToColorTemperatureCommand {
+                    ColorTemperature = mireds, TransitionTime = 4
+                }).ConfigureAwait(false);
+                if (result?.Response is DefaultResponse reply && reply.StatusCode != ZclStatus.SUCCESS)
+                    return new ResponseStatus(Status.Error, $"Color temperature: {reply.StatusCode}");
+                // Read once after the transition, also for devices without unsolicited reporting.
+                await Task.Delay(400).ConfigureAwait(false);
+                await color.RefreshLevel(Publish, true).ConfigureAwait(false);
+                bool confirmed = await color.Read(cluster, false, Publish, mireds).ConfigureAwait(false);
+                return result?.IsSuccess() == true || confirmed ? new ResponseStatus(Status.Ok)
+                    : new ResponseStatus(Status.Error, "Color temperature unconfirmed.");
+            }
+            return new ResponseStatus(Status.Error, "No compatible color endpoint.");
+        }
+
+        private async Task RefreshNodeInfo(ZigBeeNode node, ZigBeeNodeData data, bool added = false)
+        {
+            bool changed = false;
+            try
+            {
+                bool readBasic = !added || String.IsNullOrEmpty(data.ManufacturerName) || String.IsNullOrEmpty(data.ModelIdentifier);
+                changed = await QueryNodeData(node, data, readBasic).ConfigureAwait(false);
+            }
+            catch (Exception e) { MigService.Log.Debug($"ZigBee discovery for {node.IeeeAddress}: {e.Message}"); }
+            if (added || changed) OnInterfaceModulesChanged(this.GetDomain());
+        }
+
+        internal async Task<bool> QueryNodeData(ZigBeeNode node, ZigBeeNodeData data, bool readBasic = true)
         {
             OnInterfacePropertyChanged(this.GetDomain(), node.IeeeAddress.ToString(), "ZigBee Node", EventPath_Endpoints, node.GetEndpoints().Count);
-            bool occupancySensing = false;
-            bool colorControl = false;
-            bool levelControl = false;
-            bool onOff = false;
-            bool iasZone = false;
-            bool electricalMeasurement = false;
-            bool illuminanceMeasurement = false;
-            bool temperatureMeasurement = false;
-            bool windowCovering = false;
-            bool metering = false;
+            var detected = ModuleTypes.Generic;
+            int bestRank = 0, bestEndpoint = int.MaxValue;
             int ec = 0;
             foreach (var endpoint in node.GetEndpoints())
             {
-                OnInterfacePropertyChanged(this.GetDomain(), node.IeeeAddress.ToString(), "ZigBee Node", $"{EventPath_Endpoints}.{ec}.ID", endpoint.EndpointId);
+                string prefix = $"{EventPath_Endpoints}.{ec}";
+                RouteEvent(node, "ZigBee Node", prefix + ".ID", endpoint.EndpointId);
+                var commandClusters = ZigBeeBinding.RemoteCommandClusters.Where(id => ZigBeeBinding.IsRemoteCommandCluster(endpoint, id));
+                RouteEvent(node, "ZigBee Node", prefix + ".CommandClusters", string.Join(",", commandClusters));
+                ZigBeeColor color = null;
+                var colorCluster = endpoint.GetInputCluster(ZclColorControlCluster.CLUSTER_ID);
+                if (colorCluster != null && endpoint.EndpointId != 242)
+                {
+                    color = ColorFor(endpoint, colorCluster);
+                    void Publish(string key, object value) => PublishColor(node, endpoint, key, value);
+                    if (await color.Read(colorCluster, true, Publish).ConfigureAwait(false))
+                        await color.RefreshLevel(Publish).ConfigureAwait(false);
+                    if (color.MinMireds.HasValue) RouteEvent(node, "ZigBee Node", prefix + ".MaxKelvin", ZigBeeColor.Kelvin(color.MinMireds.Value));
+                    if (color.MaxMireds.HasValue) RouteEvent(node, "ZigBee Node", prefix + ".MinKelvin", ZigBeeColor.Kelvin(color.MaxMireds.Value));
+                }
+                var kind = ZigBeeDeviceRecognition.Classify(endpoint, color?.Capabilities, out string colorSupport);
+                if (colorSupport != null)
+                    RouteEvent(node, "ZigBee Node", prefix + ".ColorSupport", colorSupport);
+                // HG has one module per IEEE address. Prefer a declared load, then another
+                // controllable endpoint, then a sensor. Break ties by endpoint number.
+                int rank = kind == ModuleTypes.Generic ? 0 : kind == ModuleTypes.Sensor ? 1 :
+                    ZigBeeBinding.IsLoadEndpoint(endpoint.ProfileId, endpoint.DeviceId) ? 3 : 2;
+                if (rank > bestRank || (rank == bestRank && endpoint.EndpointId < bestEndpoint))
+                {
+                    detected = kind;
+                    bestRank = rank;
+                    bestEndpoint = endpoint.EndpointId;
+                }
                 foreach (var clusterId in endpoint.GetInputClusterIds())
                 {
-                    switch (clusterId)
-                    {
-                        case ZclOnOffCluster.CLUSTER_ID:
-                            onOff = true;
-                            break;
-                        case ZclIasZoneCluster.CLUSTER_ID:
-                            iasZone = true;
-                            break;
-                        case ZclColorControlCluster.CLUSTER_ID:
-                            colorControl = true;
-                            break;
-                        case ZclLevelControlCluster.CLUSTER_ID:
-                            levelControl = true;
-                            break;
-                        case ZclElectricalMeasurementCluster.CLUSTER_ID:
-                            electricalMeasurement = true;
-                            break;
-                        case ZclIlluminanceLevelSensingCluster.CLUSTER_ID:
-                        case ZclIlluminanceMeasurementCluster.CLUSTER_ID:
-                            illuminanceMeasurement = true;
-                            break;
-                        case ZclOccupancySensingCluster.CLUSTER_ID:
-                            occupancySensing = true;
-                            break;
-                        case ZclWindowCoveringCluster.CLUSTER_ID:
-                            windowCovering = true;
-                            break;
-                        case ZclTemperatureMeasurementCluster.CLUSTER_ID:
-                            temperatureMeasurement = true;
-                            break;
-                        case ZclMeteringCluster.CLUSTER_ID:
-                            metering = true;
-                            break;
-                    }
                     var clusterName = endpoint.GetInputCluster(clusterId)
                         .GetClusterName();
                     OnInterfacePropertyChanged(this.GetDomain(), node.IeeeAddress.ToString(), "ZigBee Node", $"{EventPath_Endpoints}.{ec}.{clusterId}", clusterName);
@@ -857,24 +1091,39 @@ namespace MIG.Interfaces.HomeAutomation
                 ec++;
             }
             bool updateModules = false;
-            var module = modules.Find((m) => m.Address == node.IeeeAddress.ToString());
-            var defaultEndpoint = node.GetEndpoints().FirstOrDefault();
-            if (defaultEndpoint != null)
+            if (node.IsDiscovered())
             {
-                // Get manufacturer / model
-                var cluster = defaultEndpoint.GetInputCluster(ZclBasicCluster.CLUSTER_ID);
+                RouteEvent(node, "ZigBee Node", "ZigBeeNode.DetectedType", detected.ToString());
+                // Older saved modules have no record of how their type was chosen.
+                if (data.TypeDetectedAutomatically && data.Type != data.DetectedType)
+                {
+                    data.TypeDetectedAutomatically = false;
+                    updateModules = true;
+                }
+                if (detected != ModuleTypes.Generic && (data.Type == ModuleTypes.Generic || data.TypeDetectedAutomatically))
+                {
+                    updateModules = data.Type != detected;
+                    data.Type = detected;
+                    data.TypeDetectedAutomatically = true;
+                }
+                updateModules |= data.DetectedType != detected;
+                data.DetectedType = detected;
+            }
+            if (readBasic)
+            {
+                var cluster = node.GetEndpoints().Select(ep => ep.GetInputCluster(ZclBasicCluster.CLUSTER_ID)).FirstOrDefault(c => c != null);
                 if (cluster != null)
                 {
                     string manufacturerName = (string)(await cluster.ReadAttributeValue(ZclBasicCluster.ATTR_MANUFACTURERNAME));
                     if (manufacturerName != null)
                     {
-                        (module?.CustomData as ZigBeeNodeData).ManufacturerName = manufacturerName; 
+                        data.ManufacturerName = manufacturerName;
                         OnInterfacePropertyChanged(this.GetDomain(), node.IeeeAddress.ToString(), "ZigBee Node", EventPath_ManufacturerName, manufacturerName);
                     }
                     string modelIdentifier = (string)(await cluster.ReadAttributeValue(ZclBasicCluster.ATTR_MODELIDENTIFIER));
                     if (modelIdentifier != null)
                     {
-                        (module?.CustomData as ZigBeeNodeData).ModelIdentifier = modelIdentifier; 
+                        data.ModelIdentifier = modelIdentifier;
                         OnInterfacePropertyChanged(this.GetDomain(), node.IeeeAddress.ToString(), "ZigBee Node", EventPath_ModelIdentifier, modelIdentifier);
                     }
                     var genericDeviceType = (await cluster.ReadAttributeValue(ZclBasicCluster.ATTR_GENERICDEVICETYPE));
@@ -882,41 +1131,20 @@ namespace MIG.Interfaces.HomeAutomation
                     {
                         OnInterfacePropertyChanged(this.GetDomain(), node.IeeeAddress.ToString(), "ZigBee Node", EventPath_GenericDeviceType, genericDeviceType);
                     }
-                    updateModules = manufacturerName != null || modelIdentifier != null || genericDeviceType != null;
+                    updateModules |= manufacturerName != null || modelIdentifier != null || genericDeviceType != null;
                 }
             }
-            // Probe device type
-            if (module != null && module.CustomData.Type == ModuleTypes.Generic)
-            {
-                if (colorControl)
-                {
-                    module.CustomData.Type = ModuleTypes.Color;
-                }
-                else if (levelControl && !occupancySensing)
-                {
-                    module.CustomData.Type = ModuleTypes.Color;
-                }
-                else if (iasZone || occupancySensing || illuminanceMeasurement || temperatureMeasurement || windowCovering || electricalMeasurement || metering)
-                {
-                    module.CustomData.Type = ModuleTypes.Sensor;
-                }
-                else if (onOff)
-                {
-                    module.CustomData.Type = ModuleTypes.Switch;
-                }
-                updateModules = updateModules || module.CustomData.Type != ModuleTypes.Generic;
-            }
-            if (updateModules)
-            {
-                UpdateModules();
-            }
+            return updateModules;
         }
 
         private async Task<bool> ReadClusterLevelData(ZigBeeNode node, ZigBeeNodeData nodeData)
         {
-            var endpoint = node.GetEndpoints().FirstOrDefault(e => e.GetInputClusterIds().Contains(ZclOnOffCluster.CLUSTER_ID))
-                ?? node.GetEndpoints().FirstOrDefault(e => e.GetInputClusterIds().Contains(ZclLevelControlCluster.CLUSTER_ID));
+            var endpoint = CommandEndpoint(node, ZclOnOffCluster.CLUSTER_ID) ?? CommandEndpoint(node, ZclLevelControlCluster.CLUSTER_ID);
             if (endpoint == null) return false;
+            var color = LightStateCluster(node, endpoint);
+            if (color != null)
+                return await ColorFor(endpoint, color).RefreshLevel((k,v) => PublishColor(node, endpoint, k, v),
+                    true, true).ConfigureAwait(false);
             var address = node.IeeeAddress.ToString();
             var onOff = endpoint.GetInputCluster(ZclOnOffCluster.CLUSTER_ID);
             var level = endpoint.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID);
@@ -936,35 +1164,140 @@ namespace MIG.Interfaces.HomeAutomation
             return true;
         }
 
-        internal void ReceiveReport(string address, ZigBeeCommand command)
+        private ZigBeeMeasurements MeasurementsFor(ZigBeeNode node, ZigBeeEndpoint endpoint, ZclCluster cluster)
         {
-            string action = null;
+            return measurements.GetValue(cluster, key =>
+            {
+                // HG exposes one module per IEEE address. Keep additional metering
+                // endpoints separate while retaining the standard path for the first.
+                ushort id = key.GetClusterId();
+                int first = node.GetEndpoints().Where(ep => ep.GetInputCluster(id) != null).Min(ep => ep.EndpointId);
+                string suffix = endpoint.EndpointId == first ? "" : "." + endpoint.EndpointId;
+                return new ZigBeeMeasurements(id, key.ReadAttributes,
+                    (path, value) => RouteEvent(node, "ZigBee Node", path + suffix, value));
+            });
+        }
+
+        private async Task<ResponseStatus> ReadMeasurements(ZigBeeNode node, Commands command)
+        {
+            var clusterIds = command == Commands.Battery_Get
+                ? new[] { ZclPowerConfigurationCluster.CLUSTER_ID }
+                : new[] { ZclElectricalMeasurementCluster.CLUSTER_ID, ZclMeteringCluster.CLUSTER_ID };
+            bool supported = false, published = false;
+            foreach (var endpoint in node.GetEndpoints())
+            {
+                foreach (var id in clusterIds)
+                {
+                    var cluster = endpoint.GetInputCluster(id);
+                    if (cluster == null) continue;
+                    supported = true;
+                    try
+                    {
+                        published |= await MeasurementsFor(node, endpoint, cluster).ReadAsync().ConfigureAwait(false);
+                    }
+                    catch (Exception e)
+                    {
+                        MigService.Log.Debug($"Could not read ZigBee measurements from {endpoint.GetEndpointAddress()}: {e.Message}");
+                    }
+                }
+            }
+            if (published) return new ResponseStatus(Status.Ok);
+            return new ResponseStatus(Status.Error, supported ? "No valid measurement received." : "Measurement cluster not supported.");
+        }
+
+        private static string RemoteAction(ZigBeeCommand command)
+        {
+            string Direction(byte mode, string up, string down) =>
+                mode == 0 ? up : mode == 1 ? down : null;
+
             switch (command)
             {
                 case OnCommand _:
-                    action = "On";
-                    break;
+                    return "On";
                 case OffCommand _:
                 case OffWithEffectCommand _:
-                    action = "Off";
-                    break;
-                case StepCommand step when step.StepMode == 0:
-                    action = "BrightnessUp";
-                    break;
-                case StepCommand step when step.StepMode == 1:
-                    action = "BrightnessDown";
-                    break;
+                    return "Off";
+                case ToggleCommand _:
+                    return "Toggle";
+                case StepCommand step:
+                    return Direction(step.StepMode, "BrightnessUp", "BrightnessDown");
+                case StepWithOnOffCommand stepWithOnOff:
+                    return Direction(stepWithOnOff.StepMode, "BrightnessUp", "BrightnessDown");
+                case MoveCommand move:
+                    return Direction(move.MoveMode, "BrightnessMoveUp", "BrightnessMoveDown");
+                case MoveWithOnOffCommand moveWithOnOff:
+                    return Direction(moveWithOnOff.MoveMode, "BrightnessMoveUp", "BrightnessMoveDown");
                 case StopCommand _:
-                    action = "BrightnessStop";
-                    break;
+                case StopWithOnOffCommand _:
+                    return "BrightnessStop";
+                case RecallSceneCommand scene:
+                    return FormattableString.Invariant($"RecallScene/{scene.GroupId}/{scene.SceneId}");
+                default:
+                    return null;
             }
+        }
+
+        internal void ReceiveReport(string address, ZigBeeCommand command, ZigBeeNode sourceNode = null)
+        {
+            string action = RemoteAction(command);
             if (action != null)
                 OnInterfacePropertyChanged(this.GetDomain(), address, "ZigBee Remote", ModuleEvents.Receiver_Action, action);
             else if (command is ZoneStatusChangeNotificationCommand zone && command.ClusterId == ZclIasZoneCluster.CLUSTER_ID)
                 ReportZoneStatus(address, zone.ZoneStatus);
             else if (command is ReportAttributesCommand attributes && attributes.Reports != null)
+            {
+                if (command.ClusterId == ZclColorControlCluster.CLUSTER_ID && command.SourceAddress is ZigBeeEndpointAddress colorSource)
+                {
+                    var ep = sourceNode?.GetEndpoint(colorSource.Endpoint);
+                    var cluster = ep?.GetInputCluster(command.ClusterId);
+                    if (cluster != null)
+                    {
+                        var state = ColorFor(ep, cluster);
+                        void Publish(string key, object value) => PublishColor(sourceNode, ep, key, value);
+                        if (state.Apply(attributes.Reports.Select(r => (r.AttributeIdentifier, r.AttributeValue)), Publish))
+                            _ = state.RefreshLevel(Publish);
+                    }
+                    return;
+                }
+                if (ZigBeeMeasurements.Supports(command.ClusterId))
+                {
+                    if (command.SourceAddress is ZigBeeEndpointAddress source)
+                    {
+                        var endpoint = sourceNode?.GetEndpoint(source.Endpoint);
+                        var cluster = endpoint?.GetInputCluster(command.ClusterId);
+                        if (cluster != null)
+                        {
+                            foreach (var report in attributes.Reports.Where(r =>
+                                (command.ClusterId == ZclElectricalMeasurementCluster.CLUSTER_ID &&
+                                 r.AttributeIdentifier == ZclElectricalMeasurementCluster.ATTR_ACTIVEPOWER && r.AttributeValue is short watts && watts != short.MinValue) ||
+                                (command.ClusterId == ZclPowerConfigurationCluster.CLUSTER_ID &&
+                                 r.AttributeIdentifier == ZclPowerConfigurationCluster.ATTR_BATTERYPERCENTAGEREMAINING && r.AttributeValue is byte percent && percent <= 200)))
+                                OnInterfacePropertyChanged(this.GetDomain(), address, "ZigBee reporting",
+                                    $"ZigBeeNode.Reporting.{endpoint.EndpointId}.{command.ClusterId:X4}.{report.AttributeIdentifier:X4}.LastReport",
+                                    DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                            _ = MeasurementsFor(sourceNode, endpoint, cluster).ReportAsync(attributes.Reports);
+                        }
+                    }
+                    return;
+                }
+                if ((command.ClusterId == ZclOnOffCluster.CLUSTER_ID || command.ClusterId == ZclLevelControlCluster.CLUSTER_ID)
+                    && command.SourceAddress is ZigBeeEndpointAddress lightSource)
+                {
+                    var lightEndpoint = sourceNode?.GetEndpoint(lightSource.Endpoint);
+                    var stateCluster = lightEndpoint == null ? null : LightStateCluster(sourceNode, lightEndpoint);
+                    if (stateCluster != null)
+                    {
+                        var state = ColorFor(lightEndpoint, stateCluster);
+                        void Publish(string key, object value) => PublishColor(sourceNode, lightEndpoint, key, value);
+                        foreach (var report in attributes.Reports.Where(r => r.AttributeIdentifier == 0))
+                            if (state.ObserveLevel(command.ClusterId, report.AttributeValue, Publish))
+                                _ = state.RefreshLevel(Publish, fetchMissingColor: true);
+                        return;
+                    }
+                }
                 foreach (var report in attributes.Reports)
                     ReportAttribute(address, command.ClusterId, report.AttributeIdentifier, report.AttributeValue);
+            }
         }
 
         private void ReportAttribute(string address, ushort cluster, ushort attribute, object value)
@@ -1017,7 +1350,7 @@ namespace MIG.Interfaces.HomeAutomation
 
     internal sealed class ConBeeNetworkManager : ZigBeeNetworkManager, IZigBeeTransportReceive
     {
-        internal ConBeeNetworkManager(ZigbeeDongleConBee transport) : base(transport) { }
+        internal ConBeeNetworkManager(ZigbeeDongleConBee transport) : base(new ZigBeeIasTransport(transport)) { }
 
         void IZigBeeTransportReceive.ReceiveCommand(ZigBeeApsFrame frame)
         {
@@ -1025,8 +1358,10 @@ namespace MIG.Interfaces.HomeAutomation
             // group commands with endpoint 0. ZigBeeNet accepts endpoint 1 or 0xFF for ZCL.
             if (frame.Profile == 0x0104 && frame.DestinationEndpoint == 0 &&
                 frame.DestinationAddress != 0 && frame.DestinationAddress != LocalNwkAddress && frame.DestinationAddress < 0xFFF8 &&
-                (frame.Cluster == ZclOnOffCluster.CLUSTER_ID || frame.Cluster == ZclLevelControlCluster.CLUSTER_ID) &&
-                frame.Payload != null && frame.Payload.Length >= 3 && (frame.Payload[0] & 0x0F) == 0x01)
+                frame.Payload != null && frame.Payload.Length >= 3 && (frame.Payload[0] & 0x0F) == 0x01 &&
+                (frame.Cluster == ZclOnOffCluster.CLUSTER_ID || frame.Cluster == ZclLevelControlCluster.CLUSTER_ID ||
+                 (frame.Cluster == ZclScenesCluster.CLUSTER_ID && frame.Payload[2] == RecallSceneCommand.COMMAND_ID &&
+                  frame.Payload.Length >= 6)))
             {
                 frame.DestinationEndpoint = 0xFF;
             }
@@ -1074,6 +1409,8 @@ namespace MIG.Interfaces.HomeAutomation
         }
         public ushort Transition = 4; // 400ms
         public ModuleTypes Type = ModuleTypes.Generic;
+        public ModuleTypes? DetectedType;
+        public bool TypeDetectedAutomatically;
         public string ManufacturerName = "";
         public string ModelIdentifier = "";
     }
@@ -1095,7 +1432,7 @@ namespace MIG.Interfaces.HomeAutomation
             if (command is DeviceAnnounce)
                 _zigBee.ControllerEvent("Controller.Status", "Announce node " + node.IeeeAddress);
             else
-                _zigBee.ReceiveReport(node.IeeeAddress.ToString(), command);
+                _zigBee.ReceiveReport(node.IeeeAddress.ToString(), command, node);
         }
     }
 
