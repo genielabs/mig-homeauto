@@ -296,6 +296,25 @@ public class ZigBeeColorTests
         Assert.That(events["Status.Level"], Is.EqualTo(180 / 254d));
     }
 
+    [Test]
+    public void ConsecutiveAcknowledgedTogglesRestoreTheLastLevelBeforeReadback()
+    {
+        var state = new ZigBeeColor(node.GetEndpoint(1));
+        var levels = new List<double>();
+        void Publish(string path, object value)
+        {
+            if (path == "Status.Level") levels.Add((double)value);
+        }
+        state.ObserveLevel(6, true, Publish);
+        state.ObserveLevel(8, (byte)178, Publish);
+        for (int toggle = 0; toggle < 2; toggle++)
+        {
+            var revision = state.BeginControl(out int power, out int level);
+            state.PublishExpected(revision, power, level, ZigBee.Commands.Control_Toggle, null, null, Publish);
+        }
+        Assert.That(levels, Is.EqualTo(new[] { 178 / 254d, 0d, 178 / 254d }));
+    }
+
     [TestCase("010000210400", "12")] // fade in progress, intermediate level ~7%
     [TestCase("010086", "00")]       // optional attribute unsupported, initially still at zero
     public async Task ToggleConfirmsTheFinalLevelWithoutAnUnsolicitedLevelReport(string remaining, string intermediate)
@@ -303,9 +322,8 @@ public class ZigBeeColorTests
         Report(1, "0000207F010020FE");
         ReplyLevel(1, 178);
         ExpectEvent("Status.Level", 178 / 254d);
-        var off = Command("Control.Toggle");
-        Exchange(1, "02", "0B0200", 6);
-        Assert.That((await off.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        // Start from a confirmed OFF with remembered brightness, as reported by the lamp.
+        Report(1, "00001000", 6);
         Assert.That(driver.Events["Status.Level"], Is.EqualTo(0d));
         var on = Command("Control.Toggle");
         Exchange(1, "02", "0B0200", 6);
