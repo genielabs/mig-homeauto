@@ -23,9 +23,11 @@ namespace MIG.Interfaces.HomeAutomation
         private readonly object stateLock = new object();
         private bool? on;
         private double? reportedLevel;
+        private double? expectedLevel, lastOnLevel;
         private double? activeHue, activeSaturation, publishedLevel;
         private string publishedColor;
         private int powerRevision, levelRevision, colorRevision;
+        private int controlRevision;
         private readonly ZigBeeEndpoint endpoint;
         private readonly SemaphoreSlim refresh = new SemaphoreSlim(1);
         private readonly bool rgbByDescriptor;
@@ -50,7 +52,8 @@ namespace MIG.Interfaces.HomeAutomation
 
         internal bool MatchesLevel(double value)
         {
-            lock (stateLock) return EffectiveLevel is double level && Math.Round(level * 254) == Math.Round(value * 254);
+            lock (stateLock) return !expectedLevel.HasValue && EffectiveLevel is double level &&
+                Math.Round(level * 254) == Math.Round(value * 254);
         }
 
         internal bool ObserveLevel(ushort cluster, object value, Action<string, object> publish)
@@ -62,11 +65,15 @@ namespace MIG.Interfaces.HomeAutomation
                     powerRevision++;
                     if (state && on == false && reportedLevel == 0) reportedLevel = null;
                     on = state;
+                    if (!state || expectedLevel == 0 || endpoint.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) == null)
+                        expectedLevel = null;
                 }
                 else if (cluster == ZclLevelControlCluster.CLUSTER_ID && value is byte brightness && brightness < 255)
                 {
                     levelRevision++;
                     reportedLevel = brightness / 254d;
+                    // CurrentLevel can remain nonzero while the lamp is switching off.
+                    if (on != false && expectedLevel != 0) expectedLevel = null;
                 }
                 else return false;
                 PublishState(publish);
@@ -76,8 +83,9 @@ namespace MIG.Interfaces.HomeAutomation
 
         private void PublishState(Action<string, object> publish)
         {
-            var level = EffectiveLevel;
+            var level = expectedLevel ?? EffectiveLevel;
             if (!level.HasValue) return;
+            if (level > 0) lastOnLevel = level;
             if (publishedLevel != level)
             {
                 publishedLevel = level;
@@ -91,9 +99,76 @@ namespace MIG.Interfaces.HomeAutomation
             publish("Status.ColorHsb", hsb);
         }
 
+        internal int BeginControl(out int powerVersion, out int levelVersion)
+        {
+            lock (stateLock)
+            {
+                powerVersion = powerRevision;
+                levelVersion = levelRevision;
+                return ++controlRevision;
+            }
+        }
+
+        internal void PublishExpected(int revision, int powerVersion, int levelVersion, ZigBee.Commands command,
+            double? target, ZigBeeNodeData remembered, Action<string, object> publish)
+        {
+            lock (stateLock)
+            {
+                // A newer command or a device observation received before the acknowledgement wins.
+                if (revision != controlRevision || powerVersion != powerRevision || levelVersion != levelRevision) return;
+                bool? wasOn = expectedLevel.HasValue ? expectedLevel.Value > 0 : on;
+                if (!wasOn.HasValue && remembered?.LastLevel > 0) wasOn = remembered.Level > 0;
+                if (command == ZigBee.Commands.Control_Toggle && !wasOn.HasValue) return;
+                if (command == ZigBee.Commands.Control_Off || (command == ZigBee.Commands.Control_Toggle && wasOn == true))
+                    target = 0;
+                else if (command == ZigBee.Commands.Control_On || command == ZigBee.Commands.Control_Toggle)
+                {
+                    target = lastOnLevel;
+                    if (!target.HasValue && remembered?.LastLevel > 0) target = remembered.LastLevel;
+                    if (endpoint.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) == null) target = 1;
+                }
+                if (!target.HasValue) return;
+                expectedLevel = target;
+                // Discard older in-flight reads. Fresh reports and post-command reads still take precedence.
+                powerRevision++;
+                levelRevision++;
+                PublishState(publish);
+            }
+        }
+
+        // On/Off commands use the lamp's own fade time. An acknowledgement can arrive
+        // while CurrentLevel is still near zero, with no subsequent attribute report.
+        internal async Task ConfirmPowerChange(int revision, Func<bool> connected, Action<string, object> publish)
+        {
+            int delayMs = 500;
+            double? previous = null;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                await Task.Delay(delayMs).ConfigureAwait(false);
+                if (revision != Volatile.Read(ref controlRevision) || !connected()) return;
+                int? remaining = null;
+                double? sample = null;
+                await RefreshLevel(publish, true, attempt == 0, (level, time) =>
+                {
+                    sample = level;
+                    remaining = time;
+                    // The expected level is the fade target. Only reconcile it with a
+                    // settled sample, or with the last available read if timing is unknown.
+                    return time == 0 || (time == null && previous == level) || attempt == 4;
+                }).ConfigureAwait(false);
+                if (remaining == 0 || (remaining == null && sample.HasValue && sample == previous)) return;
+                lock (stateLock) { if (on == false) return; }
+                previous = sample;
+                // RemainingTime is optional. If absent, check for a stable level with
+                // bounded backoff; never continuously poll an idle light.
+                delayMs = remaining > 0 ? remaining.Value * 100 + 100 : 500 << attempt;
+            }
+        }
+
         // Read only missing channels on spontaneous reports. A newer report wins over
         // an in-flight read, including when an OFF arrives while reading CurrentLevel.
-        internal async Task<bool> RefreshLevel(Action<string, object> publish, bool force = false, bool fetchMissingColor = false)
+        internal async Task<bool> RefreshLevel(Action<string, object> publish, bool force = false, bool fetchMissingColor = false,
+            Func<double, int?, bool> transitionSample = null)
         {
             if (force) await refresh.WaitAsync().ConfigureAwait(false);
             else if (!refresh.Wait(0)) return false;
@@ -112,11 +187,31 @@ namespace MIG.Interfaces.HomeAutomation
                         if (!force && (power ? on.HasValue : reportedLevel.HasValue)) continue;
                         revision = power ? powerRevision : levelRevision;
                     }
-                    var value = await cluster.ReadAttributeValue(0).ConfigureAwait(false);
+                    object value;
+                    int? remaining = null;
+                    if (!power && transitionSample != null)
+                    {
+                        var reply = await cluster.ReadAttributes(new List<ushort> {
+                            ZclLevelControlCluster.ATTR_CURRENTLEVEL, ZclLevelControlCluster.ATTR_REMAININGTIME
+                        }).ConfigureAwait(false);
+                        var records = (reply?.Response as ReadAttributesResponse)?.Records;
+                        value = records?.FirstOrDefault(r => r.AttributeIdentifier == ZclLevelControlCluster.ATTR_CURRENTLEVEL &&
+                            r.Status == ZclStatus.SUCCESS)?.AttributeValue;
+                        if (records?.FirstOrDefault(r => r.AttributeIdentifier == ZclLevelControlCluster.ATTR_REMAININGTIME &&
+                            r.Status == ZclStatus.SUCCESS)?.AttributeValue is ushort time && time < ushort.MaxValue)
+                            remaining = time;
+                        if (!(value is byte)) value = await cluster.ReadAttributeValue(0).ConfigureAwait(false);
+                    }
+                    else value = await cluster.ReadAttributeValue(0).ConfigureAwait(false);
                     lock (stateLock)
                     {
                         if (revision == (power ? powerRevision : levelRevision))
+                        {
+                            if (!power && transitionSample != null && value is byte level && level < byte.MaxValue &&
+                                !transitionSample(level / 254d, remaining) && expectedLevel.HasValue)
+                                continue;
                             received |= ObserveLevel(id, value, publish);
+                        }
                     }
                 }
                 bool missingColor;

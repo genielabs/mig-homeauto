@@ -47,6 +47,48 @@ public class ZWaveReportTests
         Assert.That(driver.Properties["ZWaveNode.Notification.SupportedEvents.5"], Is.EqualTo("[2]"));
     }
 
+    [TestCase("320221640030883c000000000000", "Meter.KilowattHour", 3180.604)]
+    [TestCase("3202210907", "Meter.KilovoltAmpereHour", 7)]
+    [TestCase("3202011107", "Meter.Watts", 7)]
+    [TestCase("3202211907", "Meter.Pulses", 7)]
+    [TestCase("3202a1240000099b000000000000", "Meter.AcVoltage", 245.9)]
+    [TestCase("3202a16a04d2", "Meter.AcCurrent", 1.234)]
+    [TestCase("3202a13226d6", "Meter.PowerFactor", 994.2)]
+    [TestCase("3202a19226d6", "Meter.PowerFactor", 0.9942)]
+    [TestCase("3202a13c0000020f00000000000000", "Meter.ReactivePower", 52.7)]
+    [TestCase("3202c13aff850005005a01", "Meter.Export.ReactiveEnergy", -12.3)]
+    [TestCase("3202410107", "Meter.Export.KilowattHour", 7)]
+    [TestCase("3202231107", "ZWaveNode.Meter.Type.3.Scale.2.Rate.1", 7)]
+    [TestCase("3202611107", "ZWaveNode.Meter.Type.1.Scale.2.Rate.3", 7)]
+    public void MeterPublishesOneReadingWithItsDeclaredScaleAndPrecision(string frame, string path, double value)
+    {
+        using var controller = new TestController();
+        var driver = new TestDriver(controller);
+        var node = new ZWaveNode(controller, 12);
+        node.CommandClasses.Add(new NodeCommandClass(0x32, 4));
+        controller.Receive(new Meter().GetEvent(node, System.Convert.FromHexString(frame)));
+        Assert.That(driver.Properties.Keys, Is.EquivalentTo(new[] { path }));
+        Assert.That(driver.Properties[path], Is.EqualTo(value));
+    }
+
+    [Test]
+    public void MeterAndSensorReportsKeepDirectionQuantityAndEndpointSeparate()
+    {
+        using var controller = new TestController();
+        var driver = new TestDriver(controller);
+        var node = new ZWaveNode(controller, 12);
+        var channel = new MultiInstance();
+        controller.Receive(channel.GetEvent(node, System.Convert.FromHexString("600d0200320221112a")));
+        controller.Receive(channel.GetEvent(node, System.Convert.FromHexString("600d02003202411109")));
+        controller.Receive(channel.GetEvent(node, System.Convert.FromHexString("600d02003202a13226d6")));
+        controller.Receive(new SensorMultilevel().GetEvent(node, System.Convert.FromHexString("3105040105")));
+        Assert.That(driver.Properties["Meter.Watts.2"], Is.EqualTo(42));
+        Assert.That(driver.Properties["Meter.Export.Watts.2"], Is.EqualTo(9));
+        Assert.That(driver.Properties["Meter.PowerFactor.2"], Is.EqualTo(994.2));
+        Assert.That(driver.Properties["Sensor.Power"], Is.EqualTo(5));
+        Assert.That(driver.Properties.Count, Is.EqualTo(4));
+    }
+
     [Test]
     public void AssociationReportsKeepGroupsAndEndpointDestinationsDistinct()
     {

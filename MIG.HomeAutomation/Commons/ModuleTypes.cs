@@ -19,6 +19,7 @@ namespace MIG.Interfaces.HomeAutomation.Commons
         DoorLock,
         MediaTransmitter,
         MediaReceiver,
-        VideoInput
+        VideoInput,
+        Remote
     }
 }

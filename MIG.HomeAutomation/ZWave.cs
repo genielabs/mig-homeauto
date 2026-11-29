@@ -968,33 +968,49 @@ namespace MIG.Interfaces.HomeAutomation
             }
         }
 
+        private static string GetMeterProperty(EnergyValue reading)
+        {
+            string path;
+            switch (reading.Parameter)
+            {
+                case ZWaveEnergyScaleType.kWh: path = ModuleEvents.Meter_KwHour; break;
+                case ZWaveEnergyScaleType.kVAh: path = ModuleEvents.Meter_KvaHour; break;
+                case ZWaveEnergyScaleType.Watt: path = ModuleEvents.Meter_Watts; break;
+                case ZWaveEnergyScaleType.Pulses: path = ModuleEvents.Meter_Pulses; break;
+                case ZWaveEnergyScaleType.ACVolt: path = ModuleEvents.Meter_AcVoltage; break;
+                case ZWaveEnergyScaleType.ACCurrent: path = ModuleEvents.Meter_AcCurrent; break;
+                case ZWaveEnergyScaleType.PowerFactor: path = ModuleEvents.Meter_PowerFactor; break;
+                case ZWaveEnergyScaleType.ReactivePower: path = ModuleEvents.Meter_ReactivePower; break;
+                case ZWaveEnergyScaleType.ReactiveEnergy: path = ModuleEvents.Meter_ReactiveEnergy; break;
+                default: path = null; break;
+            }
+            if (path != null)
+            {
+                switch (reading.RateType)
+                {
+                    case MeterRateType.Unspecified:
+                    case MeterRateType.Import: return path;
+                    case MeterRateType.Export: return path.Insert("Meter.".Length, "Export.");
+                }
+            }
+            // Keep the protocol identifiers for readings without a corresponding MIG quantity.
+            return FormattableString.Invariant($"ZWaveNode.Meter.Type.{reading.MeterType}.Scale.{reading.Scale}.Rate.{(int)reading.RateType}");
+        }
+
         private void Controller_NodeUpdated(object sender, NodeUpdatedEventArgs args)
         {
-            var eventData = args.Event;
-            while (eventData != null)
+            for (var eventData = args.Event; eventData != null; eventData = eventData.NestedEvent)
             {
+                if (eventData is MeterReadingEvent meter)
+                {
+                    string path = GetIndexedParameterPath(GetMeterProperty(meter.Reading), meter.Instance);
+                    OnInterfacePropertyChanged(this.GetDomain(), meter.Node.Id.ToString(), "ZWave Node", path, meter.Reading.Value);
+                    continue;
+                }
                 string eventPath = "UnknwonParameter";
                 object eventValue = eventData.Value;
                 switch (eventData.Parameter)
                 {
-                    case EventParameter.MeterKwHour:
-                        eventPath = GetIndexedParameterPath(ModuleEvents.Meter_KwHour, eventData.Instance);
-                        break;
-                    case EventParameter.MeterKvaHour:
-                        eventPath = GetIndexedParameterPath(ModuleEvents.Meter_KvaHour, eventData.Instance);
-                        break;
-                    case EventParameter.MeterWatt:
-                        eventPath = GetIndexedParameterPath(ModuleEvents.Meter_Watts, eventData.Instance);
-                        break;
-                    case EventParameter.MeterPulses:
-                        eventPath = GetIndexedParameterPath(ModuleEvents.Meter_Pulses, eventData.Instance);
-                        break;
-                    case EventParameter.MeterAcVolt:
-                        eventPath = GetIndexedParameterPath(ModuleEvents.Meter_AcVoltage, eventData.Instance);
-                        break;
-                    case EventParameter.MeterAcCurrent:
-                        eventPath = GetIndexedParameterPath(ModuleEvents.Meter_AcCurrent, eventData.Instance);
-                        break;
                     case EventParameter.MeterPower:
                         eventPath = GetIndexedParameterPath(ModuleEvents.Sensor_Power, eventData.Instance);
                         break;
@@ -1220,7 +1236,6 @@ namespace MIG.Interfaces.HomeAutomation
                             });
                             OnInterfacePropertyChanged(this.GetDomain(), eventData.Node.Id.ToString(), "ZWave Node", path, json);
                         }
-                        eventData = eventData.NestedEvent;
                         continue;
                     case EventParameter.AssociationGroupCommandListReport:
                         var commandList = (AssociationGroupCommandListReport)eventValue;
@@ -1268,8 +1283,6 @@ namespace MIG.Interfaces.HomeAutomation
                 }
 
                 OnInterfacePropertyChanged(this.GetDomain(), eventData.Node.Id.ToString(), "ZWave Node", eventPath, eventValue);
-
-                eventData = eventData.NestedEvent;
             }
         }
 

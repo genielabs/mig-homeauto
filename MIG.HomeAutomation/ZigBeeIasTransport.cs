@@ -1,3 +1,4 @@
+using System;
 using ZigBeeNet;
 using ZigBeeNet.Security;
 using ZigBeeNet.Transport;
@@ -14,10 +15,15 @@ namespace MIG.Interfaces.HomeAutomation
     internal sealed class ZigBeeIasTransport : IZigBeeTransportTransmit, IZigBeeTransportReceive
     {
         private readonly IZigBeeTransportTransmit radio;
+        private readonly Action<ZigBeeEndpoint, ushort> reportZoneStatus;
         private IZigBeeTransportReceive receiver;
         private ZigBeeNetworkManager manager;
 
-        internal ZigBeeIasTransport(IZigBeeTransportTransmit radio) { this.radio = radio; }
+        internal ZigBeeIasTransport(IZigBeeTransportTransmit radio, Action<ZigBeeEndpoint, ushort> reportZoneStatus = null)
+        {
+            this.radio = radio;
+            this.reportZoneStatus = reportZoneStatus;
+        }
 
         public void SetZigBeeTransportReceive(IZigBeeTransportReceive receiver)
         {
@@ -28,19 +34,32 @@ namespace MIG.Interfaces.HomeAutomation
 
         public void ReceiveCommand(ZigBeeApsFrame frame)
         {
-            receiver.ReceiveCommand(frame);
             var payload = frame.Payload;
             if (frame.Profile != 0x0104 || frame.Cluster != ZclIasZoneCluster.CLUSTER_ID ||
                 frame.DestinationEndpoint != 1 || frame.DestinationAddress != manager.LocalNwkAddress ||
                 frame.AddressMode == ZigBeeNwkAddressMode.Group || frame.GroupAddress != 0 ||
-                payload == null || payload.Length < 6 || payload[0] != 0x09 ||
-                payload[2] != ZoneStatusChangeNotificationCommand.COMMAND_ID)
+                manager.NetworkState != ZigBeeNetworkState.ONLINE || payload == null || payload.Length < 6 ||
+                (payload[0] != 0x09 && payload[0] != 0x19) || payload[2] != ZoneStatusChangeNotificationCommand.COMMAND_ID)
+            {
+                receiver.ReceiveCommand(frame);
                 return;
+            }
 
-            // 0x09: standard cluster command, server to client, default response enabled.
-            if (manager.NetworkState == ZigBeeNetworkState.ONLINE)
-                manager.GetNode(frame.SourceAddress)?.GetEndpoint(frame.SourceEndpoint)?.GetInputCluster(frame.Cluster)
-                    ?.SendDefaultResponse(payload[1], payload[2], ZclStatus.SUCCESS);
+            var endpoint = manager.GetNode(frame.SourceAddress)?.GetEndpoint(frame.SourceEndpoint);
+            var cluster = endpoint?.GetInputCluster(frame.Cluster);
+            // ZigBeeNet drops IAS notifications from endpoints that omit IAS Zone from their descriptor.
+            if (endpoint != null && cluster == null && reportZoneStatus != null && payload.Length == 9)
+            {
+                reportZoneStatus(endpoint, (ushort)(payload[3] | payload[4] << 8));
+                if (payload[0] == 0x09)
+                    cluster = endpoint.GetClusterClass(frame.Cluster);
+            }
+            else
+            {
+                receiver.ReceiveCommand(frame);
+            }
+            if (payload[0] == 0x09)
+                cluster?.SendDefaultResponse(payload[1], payload[2], ZclStatus.SUCCESS);
         }
 
         public void SendCommand(ZigBeeApsFrame frame)

@@ -51,6 +51,9 @@ namespace MIG.Interfaces.HomeAutomation.Commons
             "Meter.AcVoltage";
         public static string Meter_AcCurrent =
             "Meter.AcCurrent";
+        public static string Meter_PowerFactor = "Meter.PowerFactor";
+        public static string Meter_ReactivePower = "Meter.ReactivePower";
+        public static string Meter_ReactiveEnergy = "Meter.ReactiveEnergy";
         public static string Sensor_Power =
             "Sensor.Power";
         public static string Sensor_Generic =

@@ -33,7 +33,7 @@ public class ZigBeeColorTests
             => Events[path] = value;
     }
 
-    private readonly Transport radio = new();
+    private Transport radio = null!;
     private ConBeeNetworkManager manager;
     private ZigBeeNode node;
     private Driver driver;
@@ -42,6 +42,7 @@ public class ZigBeeColorTests
     [SetUp]
     public void SetUp()
     {
+        radio = new Transport();
         manager = new ConBeeNetworkManager(radio);
         node = new ZigBeeNode(manager, new IeeeAddress("0102030405060708"), 0x1234) {
             NodeDescriptor = new NodeDescriptor(0, 64, 0, false, 0, 1, 0, 64, false, 0)
@@ -213,6 +214,8 @@ public class ZigBeeColorTests
         var request = Command("Control.Level/100");
         Exchange(1, "04FE0400", "0B0400", 8);
         Assert.That((await request.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        Assert.That(driver.Events["Status.Level"], Is.EqualTo(1d));
+        Assert.That(driver.Events["Status.ColorHsb"], Is.EqualTo("0.5,1,1"));
         ReplyLevel(1, 200); // lamp clamps the requested brightness
         ExpectEvent("Status.Level", 200 / 254d);
         ExpectEvent("Status.ColorHsb", FormattableString.Invariant($"0.5,1,{200 / 254d:R}"));
@@ -265,5 +268,60 @@ public class ZigBeeColorTests
         Report(1, "00001001", 6);
         ExpectEvent("Status.Level", 0.5);
         ExpectEvent("Status.ColorHsb", "0.5,1,0.5");
+    }
+
+    [Test]
+    public async Task RejectedOffDoesNotPublishAnExpectedLevel()
+    {
+        Report(1, "0000207F010020FE");
+        ReplyLevel(1, 127);
+        ExpectEvent("Status.Level", 0.5);
+        var off = Command("Control.Off");
+        Exchange(1, "00", "0B0081", 6);
+        Assert.That((await off.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Error));
+        Assert.That(driver.Events["Status.Level"], Is.EqualTo(0.5));
+    }
+
+    [Test]
+    public void DeviceReportBeforeAcknowledgementWinsOverPrediction()
+    {
+        var state = new ZigBeeColor(node.GetEndpoint(1));
+        var events = new Dictionary<string,object>();
+        void Publish(string key, object value) => events[key] = value;
+        state.ObserveLevel(6, true, Publish);
+        state.ObserveLevel(8, (byte)127, Publish);
+        var revision = state.BeginControl(out int power, out int level);
+        state.ObserveLevel(8, (byte)180, Publish);
+        state.PublishExpected(revision, power, level, ZigBee.Commands.Control_Level, 1, null, Publish);
+        Assert.That(events["Status.Level"], Is.EqualTo(180 / 254d));
+    }
+
+    [TestCase("010000210400", "12")] // fade in progress, intermediate level ~7%
+    [TestCase("010086", "00")]       // optional attribute unsupported, initially still at zero
+    public async Task ToggleConfirmsTheFinalLevelWithoutAnUnsolicitedLevelReport(string remaining, string intermediate)
+    {
+        Report(1, "0000207F010020FE");
+        ReplyLevel(1, 178);
+        ExpectEvent("Status.Level", 178 / 254d);
+        var off = Command("Control.Toggle");
+        Exchange(1, "02", "0B0200", 6);
+        Assert.That((await off.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        Assert.That(driver.Events["Status.Level"], Is.EqualTo(0d));
+        var on = Command("Control.Toggle");
+        Exchange(1, "02", "0B0200", 6);
+        Assert.That((await on.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        Assert.That(driver.Events["Status.Level"], Is.EqualTo(178 / 254d));
+        Exchange(1, "000000", "010000001001", 6);
+        Exchange(1, "0000000100", "0100000020" + intermediate + remaining, 8);
+        Exchange(1, "000000", "010000001001", 6);
+        Assert.That(driver.Events["Status.Level"], Is.EqualTo(178 / 254d), "An in-progress fade is not the final brightness.");
+        if (remaining == "010086")
+        {
+            Exchange(1, "0000000100", "0100000020A0010086", 8);
+            Exchange(1, "000000", "010000001001", 6);
+        }
+        Exchange(1, "0000000100", "0100000020A0" + (remaining == "010086" ? remaining : "010000210000"), 8);
+        ExpectEvent("Status.ColorHsb", FormattableString.Invariant($"0.5,1,{160 / 254d:R}"));
+        ExpectEvent("Status.Level", 160 / 254d);
     }
 }

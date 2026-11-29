@@ -7,12 +7,40 @@ namespace MIG.Interfaces.HomeAutomation
 {
     internal static class ZigBeeDeviceRecognition
     {
+        internal static bool IsRemoteEndpoint(ZigBeeEndpoint endpoint)
+        {
+            int device = endpoint.DeviceId;
+            // HA switch / scene selector / remote, or a ZHA/ZLL lighting controller.
+            bool controller = (endpoint.ProfileId == 0x0104 &&
+                (device == 0 || device == 1 || device == 4 || device == 6 || (device >= 0x0103 && device <= 0x0105))) ||
+                ((endpoint.ProfileId == 0x0104 || endpoint.ProfileId == 0xC05E) &&
+                 (device == 0x0800 || device == 0x0810 || device == 0x0820 || device == 0x0830));
+            return controller && ZigBeeBinding.RemoteCommandClusters.Any(id => ZigBeeBinding.IsRemoteCommandCluster(endpoint, id));
+        }
+
+        internal static int Priority(ZigBeeEndpoint endpoint, ModuleTypes kind)
+        {
+            if (kind == ModuleTypes.Generic) return 0;
+            if (kind == ModuleTypes.Remote) return 2;
+            if (kind == ModuleTypes.Sensor)
+            {
+                // A remote may advertise an auxiliary Simple Sensor for battery and diagnostics.
+                return endpoint.ProfileId == 0x0104 && endpoint.DeviceId == 0x000C &&
+                    !endpoint.GetInputClusterIds().Any(id => (id >= 0x0400 && id <= 0x04FF) ||
+                        id == ZclIasZoneCluster.CLUSTER_ID || id == ZclMeteringCluster.CLUSTER_ID ||
+                        id == ZclElectricalMeasurementCluster.CLUSTER_ID) ? 1 : 3;
+            }
+            if (kind == ModuleTypes.Thermostat) return 6;
+            return ZigBeeBinding.IsLoadEndpoint(endpoint.ProfileId, endpoint.DeviceId) ? 5 : 4;
+        }
+
         // Profile and device IDs come from the endpoint's Simple Descriptor.
         internal static ModuleTypes Classify(ZigBeeEndpoint endpoint, ushort? capabilities, out string colorSupport)
         {
             colorSupport = null;
             if (endpoint.EndpointId == 242 || endpoint.ProfileId == 0xA1E0) return ModuleTypes.Generic;
             var inputs = endpoint.GetInputClusterIds();
+            if (inputs.Contains(ZclThermostatCluster.CLUSTER_ID)) return ModuleTypes.Thermostat;
             bool onOff = inputs.Contains(ZclOnOffCluster.CLUSTER_ID);
             bool level = inputs.Contains(ZclLevelControlCluster.CLUSTER_ID);
             bool ha = endpoint.ProfileId == 0x0104;
@@ -56,7 +84,7 @@ namespace MIG.Interfaces.HomeAutomation
                 inputs.Contains(ZclIlluminanceLevelSensingCluster.CLUSTER_ID) || inputs.Contains(ZclIlluminanceMeasurementCluster.CLUSTER_ID) ||
                 inputs.Contains(ZclElectricalMeasurementCluster.CLUSTER_ID) || inputs.Contains(ZclMeteringCluster.CLUSTER_ID))
                 return ModuleTypes.Sensor;
-            return ModuleTypes.Generic;
+            return IsRemoteEndpoint(endpoint) ? ModuleTypes.Remote : ModuleTypes.Generic;
         }
     }
 }

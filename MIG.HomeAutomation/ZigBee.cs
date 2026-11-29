@@ -154,7 +154,10 @@ namespace MIG.Interfaces.HomeAutomation
         private readonly ConditionalWeakTable<ZclCluster, ZigBeeMeasurements> measurements =
             new ConditionalWeakTable<ZclCluster, ZigBeeMeasurements>();
         private readonly ConditionalWeakTable<ZclCluster, ZigBeeColor> colors = new ConditionalWeakTable<ZclCluster, ZigBeeColor>();
+        private readonly ConditionalWeakTable<ZclCluster, ZigBeeThermostat> thermostats =
+            new ConditionalWeakTable<ZclCluster, ZigBeeThermostat>();
         private string lastRemovedNode;
+        private readonly ConditionalWeakTable<ZigBeeNode, ZigBeeIasZones> iasZones = new ConditionalWeakTable<ZigBeeNode, ZigBeeIasZones>();
         private const string ZigBeeModulesDb = "zigbee_modules.xml";
 
         #endregion
@@ -307,6 +310,15 @@ namespace MIG.Interfaces.HomeAutomation
             }
             if (command == Commands.Battery_Get || command == Commands.Meter_Get)
                 return ReadMeasurements(node, command).GetAwaiter().GetResult();
+            if (command == Commands.Basic_Get || command == Commands.Thermostat_ModeGet || command == Commands.Thermostat_ModeSet ||
+                command == Commands.Thermostat_SetPointGet || command == Commands.Thermostat_SetPointSet ||
+                command == Commands.Thermostat_OperatingStateGet)
+            {
+                var thermostat = PrimaryThermostatEndpoint(node);
+                if (thermostat != null)
+                    return ThermostatFor(node, thermostat).Control(command, request).GetAwaiter().GetResult();
+                if (command != Commands.Basic_Get) return new ResponseStatus(Status.Error, "No thermostat cluster on device.");
+            }
             if (command == Commands.Control_ColorTemperature || command == Commands.Color_Get || command == Commands.Color_Reporting)
             {
                 bool set = command == Commands.Control_ColorTemperature;
@@ -451,8 +463,8 @@ namespace MIG.Interfaces.HomeAutomation
                     break;
             }
             networkManager = transportTransmit is ZigbeeDongleConBee conBee
-                ? new ConBeeNetworkManager(conBee)
-                : new ZigBeeNetworkManager(new ZigBeeIasTransport(transportTransmit));
+                ? new ConBeeNetworkManager(conBee, ReportZoneStatus)
+                : new ZigBeeNetworkManager(new ZigBeeIasTransport(transportTransmit, ReportZoneStatus));
 
             var dataStore = new JsonNetworkDataStore(GetDbFullPath());
             networkManager.SetNetworkDataStore(dataStore);
@@ -731,11 +743,18 @@ namespace MIG.Interfaces.HomeAutomation
                 }
                 var data = (ZigBeeNodeData)module.CustomData;
                 if (!data.DetectedType.HasValue || data.Type == ModuleTypes.Generic ||
-                    String.IsNullOrEmpty(data.ManufacturerName) || String.IsNullOrEmpty(data.ModelIdentifier))
+                    String.IsNullOrEmpty(data.ManufacturerName) || String.IsNullOrEmpty(data.ModelIdentifier) ||
+                    (data.DetectedType == ModuleTypes.Sensor && node.GetEndpoints().Any(ZigBeeDeviceRecognition.IsRemoteEndpoint)))
                 {
                     ControllerEvent("Controller.Status", "Added node " + node.IeeeAddress);
                     // get manufacturer name and model identifier
                     RefreshNodeInfo(node, data, true).GetAwaiter().GetResult();
+                }
+                else if (data.DetectedType == ModuleTypes.Sensor || data.DetectedType == ModuleTypes.DoorWindow)
+                {
+                    foreach (var endpoint in node.GetEndpoints())
+                        _ = ReadMissingZoneType(endpoint);
+                    if (UpdateDetectedType(node, data)) OnInterfaceModulesChanged(this.GetDomain());
                 }
                 ObserveInclusion(node);
             }
@@ -899,6 +918,17 @@ namespace MIG.Interfaces.HomeAutomation
             node.GetEndpoints().Where(ep => ep.EndpointId <= 240 && ep.GetInputCluster(ZclColorControlCluster.CLUSTER_ID) != null)
                 .OrderBy(ep => ep.EndpointId).FirstOrDefault();
 
+        private static ZigBeeEndpoint PrimaryThermostatEndpoint(ZigBeeNode node) =>
+            node.GetEndpoints().Where(ep => ep.EndpointId > 0 && ep.EndpointId <= 240 &&
+                ep.GetInputClusterIds().Contains(ZclThermostatCluster.CLUSTER_ID)).OrderBy(ep => ep.EndpointId).FirstOrDefault();
+
+        private ZigBeeThermostat ThermostatFor(ZigBeeNode node, ZigBeeEndpoint endpoint)
+        {
+            return thermostats.GetValue(endpoint.GetInputCluster(ZclThermostatCluster.CLUSTER_ID),
+                cluster => new ZigBeeThermostat(cluster, (path, value) => RouteEvent(node, "ZigBee Node",
+                    endpoint.EndpointId == PrimaryThermostatEndpoint(node)?.EndpointId ? path : path + "." + endpoint.EndpointId, value)));
+        }
+
         private static ZigBeeEndpoint CommandEndpoint(ZigBeeNode node, int id)
         {
             var primary = PrimaryColorEndpoint(node);
@@ -930,6 +960,8 @@ namespace MIG.Interfaces.HomeAutomation
             ZigBeeNodeData data, Commands command, MigInterfaceCommand request)
         {
             var state = ColorFor(ep, cluster);
+            int revision = state.BeginControl(out int powerVersion, out int levelVersion);
+            double? expectedLevel = null;
             var address = ep.GetEndpointAddress();
             ushort transition = 0;
             CommandResult result;
@@ -942,6 +974,7 @@ namespace MIG.Interfaces.HomeAutomation
                     if (!int.TryParse(request.GetOption(0), out int percent) || percent < 0 || percent > 100)
                         return new ResponseStatus(Status.Error, "Expected a level between 0 and 100.");
                     transition = data.Transition;
+                    expectedLevel = percent / 100d;
                     result = await SetLevel(address, percent / 100d, transition).ConfigureAwait(false);
                     break;
                 case Commands.Control_ColorHsb:
@@ -962,6 +995,10 @@ namespace MIG.Interfaces.HomeAutomation
                     break;
                 default: return new ResponseStatus(Status.Error, "Unsupported light command.");
             }
+            void Publish(string key, object value) => PublishColor(node, ep, key, value);
+            if (result != null && !result.IsError() && command != Commands.Control_ColorHsb)
+                state.PublishExpected(revision, powerVersion, levelVersion, command, expectedLevel,
+                    ep.EndpointId == PrimaryColorEndpoint(node)?.EndpointId ? data : null, Publish);
             // Keep long fades off the caller's thread. Reports during the transition still update HG.
             _ = ReadAfterTransition();
             return result?.Response is DefaultResponse reply && reply.StatusCode != ZclStatus.SUCCESS
@@ -971,9 +1008,15 @@ namespace MIG.Interfaces.HomeAutomation
             {
                 try
                 {
+                    if ((command == Commands.Control_On || command == Commands.Control_Off || command == Commands.Control_Toggle)
+                        && ep.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) != null)
+                    {
+                        await state.ConfirmPowerChange(revision, () => networkManager?.GetNode(node.IeeeAddress) == node, Publish)
+                            .ConfigureAwait(false);
+                        return;
+                    }
                     if (transition > 0) await Task.Delay(transition * 100).ConfigureAwait(false);
                     if (networkManager?.GetNode(node.IeeeAddress) != node) return;
-                    void Publish(string key, object value) => PublishColor(node, ep, key, value);
                     await state.RefreshLevel(Publish, true, command != Commands.Control_ColorHsb).ConfigureAwait(false);
                     if (command == Commands.Control_ColorHsb) await state.Read(cluster, false, Publish).ConfigureAwait(false);
                 }
@@ -1055,6 +1098,7 @@ namespace MIG.Interfaces.HomeAutomation
             foreach (var endpoint in node.GetEndpoints())
             {
                 string prefix = $"{EventPath_Endpoints}.{ec}";
+                _ = ReadMissingZoneType(endpoint);
                 RouteEvent(node, "ZigBee Node", prefix + ".ID", endpoint.EndpointId);
                 var commandClusters = ZigBeeBinding.RemoteCommandClusters.Where(id => ZigBeeBinding.IsRemoteCommandCluster(endpoint, id));
                 RouteEvent(node, "ZigBee Node", prefix + ".CommandClusters", string.Join(",", commandClusters));
@@ -1070,12 +1114,13 @@ namespace MIG.Interfaces.HomeAutomation
                     if (color.MaxMireds.HasValue) RouteEvent(node, "ZigBee Node", prefix + ".MinKelvin", ZigBeeColor.Kelvin(color.MaxMireds.Value));
                 }
                 var kind = ZigBeeDeviceRecognition.Classify(endpoint, color?.Capabilities, out string colorSupport);
+                if (kind == ModuleTypes.Thermostat)
+                    await ThermostatFor(node, endpoint).Control(Commands.Basic_Get).ConfigureAwait(false);
                 if (colorSupport != null)
                     RouteEvent(node, "ZigBee Node", prefix + ".ColorSupport", colorSupport);
-                // HG has one module per IEEE address. Prefer a declared load, then another
-                // controllable endpoint, then a sensor. Break ties by endpoint number.
-                int rank = kind == ModuleTypes.Generic ? 0 : kind == ModuleTypes.Sensor ? 1 :
-                    ZigBeeBinding.IsLoadEndpoint(endpoint.ProfileId, endpoint.DeviceId) ? 3 : 2;
+                // A thermostat can also expose a relay. Prefer its thermostat widget,
+                // then a declared load, another controllable endpoint, or a sensor.
+                int rank = ZigBeeDeviceRecognition.Priority(endpoint, kind);
                 if (rank > bestRank || (rank == bestRank && endpoint.EndpointId < bestEndpoint))
                 {
                     detected = kind;
@@ -1090,25 +1135,7 @@ namespace MIG.Interfaces.HomeAutomation
                 }
                 ec++;
             }
-            bool updateModules = false;
-            if (node.IsDiscovered())
-            {
-                RouteEvent(node, "ZigBee Node", "ZigBeeNode.DetectedType", detected.ToString());
-                // Older saved modules have no record of how their type was chosen.
-                if (data.TypeDetectedAutomatically && data.Type != data.DetectedType)
-                {
-                    data.TypeDetectedAutomatically = false;
-                    updateModules = true;
-                }
-                if (detected != ModuleTypes.Generic && (data.Type == ModuleTypes.Generic || data.TypeDetectedAutomatically))
-                {
-                    updateModules = data.Type != detected;
-                    data.Type = detected;
-                    data.TypeDetectedAutomatically = true;
-                }
-                updateModules |= data.DetectedType != detected;
-                data.DetectedType = detected;
-            }
+            bool updateModules = node.IsDiscovered() && UpdateDetectedType(node, data, detected);
             if (readBasic)
             {
                 var cluster = node.GetEndpoints().Select(ep => ep.GetInputCluster(ZclBasicCluster.CLUSTER_ID)).FirstOrDefault(c => c != null);
@@ -1134,6 +1161,7 @@ namespace MIG.Interfaces.HomeAutomation
                     updateModules |= manufacturerName != null || modelIdentifier != null || genericDeviceType != null;
                 }
             }
+            foreach (var endpoint in node.GetEndpoints()) RefreshZoneProperty(endpoint);
             return updateModules;
         }
 
@@ -1239,13 +1267,34 @@ namespace MIG.Interfaces.HomeAutomation
 
         internal void ReceiveReport(string address, ZigBeeCommand command, ZigBeeNode sourceNode = null)
         {
+            var zoneEndpoint = command.ClusterId == ZclIasZoneCluster.CLUSTER_ID && command.SourceAddress is ZigBeeEndpointAddress sourceAddress
+                ? sourceNode?.GetEndpoint(sourceAddress.Endpoint) : null;
             string action = RemoteAction(command);
             if (action != null)
                 OnInterfacePropertyChanged(this.GetDomain(), address, "ZigBee Remote", ModuleEvents.Receiver_Action, action);
             else if (command is ZoneStatusChangeNotificationCommand zone && command.ClusterId == ZclIasZoneCluster.CLUSTER_ID)
-                ReportZoneStatus(address, zone.ZoneStatus);
+                ReportZoneStatus(address, zoneEndpoint, zone.ZoneStatus);
+            else if (command is ZoneEnrollRequestCommand enroll && zoneEndpoint != null)
+                RememberZoneType(zoneEndpoint, enroll.ZoneType);
+            else if (command is ReadAttributesResponse read && zoneEndpoint != null && read.Records != null)
+            {
+                foreach (var record in read.Records)
+                    if (record.Status == ZclStatus.SUCCESS && record.AttributeIdentifier == ZclIasZoneCluster.ATTR_ZONETYPE)
+                        RememberZoneType(zoneEndpoint, record.AttributeValue);
+            }
             else if (command is ReportAttributesCommand attributes && attributes.Reports != null)
             {
+                // A single report can carry both attributes in either order.
+                if (zoneEndpoint != null)
+                    foreach (var report in attributes.Reports.Where(r => r.AttributeIdentifier == ZclIasZoneCluster.ATTR_ZONETYPE))
+                        RememberZoneType(zoneEndpoint, report.AttributeValue);
+                if (command.ClusterId == ZclThermostatCluster.CLUSTER_ID && command.SourceAddress is ZigBeeEndpointAddress thermostatSource)
+                {
+                    var ep = sourceNode?.GetEndpoint(thermostatSource.Endpoint);
+                    if (ep != null && ep.EndpointId <= 240 && ep.GetInputCluster(command.ClusterId) != null)
+                        ThermostatFor(sourceNode, ep).Report(attributes.Reports);
+                    return;
+                }
                 if (command.ClusterId == ZclColorControlCluster.CLUSTER_ID && command.SourceAddress is ZigBeeEndpointAddress colorSource)
                 {
                     var ep = sourceNode?.GetEndpoint(colorSource.Endpoint);
@@ -1296,11 +1345,11 @@ namespace MIG.Interfaces.HomeAutomation
                     }
                 }
                 foreach (var report in attributes.Reports)
-                    ReportAttribute(address, command.ClusterId, report.AttributeIdentifier, report.AttributeValue);
+                    ReportAttribute(address, command.ClusterId, report.AttributeIdentifier, report.AttributeValue, zoneEndpoint);
             }
         }
 
-        private void ReportAttribute(string address, ushort cluster, ushort attribute, object value)
+        private void ReportAttribute(string address, ushort cluster, ushort attribute, object value, ZigBeeEndpoint zoneEndpoint = null)
         {
             void Publish(string path, object reading) => OnInterfacePropertyChanged(this.GetDomain(), address, "ZigBee Node", path, reading);
             switch (cluster)
@@ -1321,7 +1370,7 @@ namespace MIG.Interfaces.HomeAutomation
                     Publish(ModuleEvents.Sensor_MotionDetect, occupancy & 1);
                     break;
                 case ZclIasZoneCluster.CLUSTER_ID when attribute == ZclIasZoneCluster.ATTR_ZONESTATUS && value is ushort zone:
-                    ReportZoneStatus(address, zone);
+                    ReportZoneStatus(address, zoneEndpoint, zone);
                     break;
                 case ZclOnOffCluster.CLUSTER_ID when attribute == ZclOnOffCluster.ATTR_ONOFF && value is bool on:
                     var switchData = modules.Find(m => m.Address == address)?.CustomData as ZigBeeNodeData;
@@ -1337,12 +1386,122 @@ namespace MIG.Interfaces.HomeAutomation
             }
         }
 
-        private void ReportZoneStatus(string address, ushort value)
+        private static ushort? CachedZoneType(ZclAttribute attribute)
         {
-            void Publish(string path, int reading) => OnInterfacePropertyChanged(this.GetDomain(), address, "ZigBee Node", path, reading);
+            // ZigBeeNet can restore a never-read enum as zero when normalizing its JSON cache.
+            if (attribute != null && attribute.LastReportTime != default &&
+                attribute.LastValue is ushort type && type != ushort.MaxValue) return type;
+            return null;
+        }
+
+        private bool UpdateDetectedType(ZigBeeNode node, ZigBeeNodeData data, ModuleTypes? descriptorType = null)
+        {
+            lock (data)
+            {
+                // A late IAS read can refine a sensor but cannot replace a thermostat or a load.
+                if (!descriptorType.HasValue && data.DetectedType != ModuleTypes.Sensor && data.DetectedType != ModuleTypes.DoorWindow)
+                    return false;
+                var detected = descriptorType ?? ModuleTypes.Sensor;
+                if (detected == ModuleTypes.Sensor)
+                {
+                    var zones = node.GetEndpoints().Where(ep => ep.EndpointId <= 240 && ep.ProfileId != 0xA1E0)
+                        .Select(ep => ep.GetInputCluster(ZclIasZoneCluster.CLUSTER_ID)).Where(cluster => cluster != null)
+                        .Select(cluster => CachedZoneType(cluster.GetAttribute(ZclIasZoneCluster.ATTR_ZONETYPE))).ToArray();
+                    if (zones.Contains((ushort)IasZoneTypeEnum.CONTACT_SWITCH) ||
+                        (data.DetectedType == ModuleTypes.DoorWindow && zones.Contains(null)))
+                        detected = ModuleTypes.DoorWindow;
+                }
+                bool changed = data.DetectedType != detected;
+                if (descriptorType.HasValue || changed)
+                    RouteEvent(node, "ZigBee Node", "ZigBeeNode.DetectedType", detected.ToString());
+                // Older saved modules have no record of how their type was chosen.
+                if (data.TypeDetectedAutomatically && data.Type != data.DetectedType)
+                {
+                    data.TypeDetectedAutomatically = false;
+                    changed = true;
+                }
+                if (detected != ModuleTypes.Generic && (data.Type == ModuleTypes.Generic || data.TypeDetectedAutomatically))
+                {
+                    changed |= data.Type != detected;
+                    data.Type = detected;
+                    data.TypeDetectedAutomatically = true;
+                }
+                data.DetectedType = detected;
+                return changed;
+            }
+        }
+
+        private async Task ReadMissingZoneType(ZigBeeEndpoint endpoint)
+        {
+            if (networkManager?.NetworkState != ZigBeeNetworkState.ONLINE) return;
+            var attribute = endpoint.GetInputCluster(ZclIasZoneCluster.CLUSTER_ID)?.GetAttribute(ZclIasZoneCluster.ATTR_ZONETYPE);
+            if (attribute == null || CachedZoneType(attribute).HasValue ||
+                !iasZones.GetValue(endpoint.Node, _ => new ZigBeeIasZones()).CanRequestType(endpoint.EndpointId)) return;
+            try
+            {
+                var value = await attribute.ReadValue(0).ConfigureAwait(false);
+                if (networkManager?.GetNode(endpoint.Node.IeeeAddress)?.GetEndpoint(endpoint.EndpointId) == endpoint)
+                    RememberZoneType(endpoint, value);
+            }
+            catch (Exception e) { MigService.Log.Debug($"ZigBee IAS zone type for {endpoint.GetEndpointAddress()}: {e.Message}"); }
+        }
+
+        private void RememberZoneType(ZigBeeEndpoint endpoint, object value)
+        {
+            var attribute = endpoint.GetInputCluster(ZclIasZoneCluster.CLUSTER_ID)?.GetAttribute(ZclIasZoneCluster.ATTR_ZONETYPE);
+            if (attribute == null || !(value is ushort type) || type == ushort.MaxValue) return;
+            if (CachedZoneType(attribute) != type)
+            {
+                attribute.UpdateValue(type);
+                networkManager?.DatabaseManager.NodeUpdated(endpoint.Node);
+            }
+            RefreshZoneProperty(endpoint);
+            var address = endpoint.GetIeeeAddress().ToString();
+            ZigBeeNodeData data;
+            lock (modules) data = modules.Find(m => m.Address == address)?.CustomData as ZigBeeNodeData;
+            if (data != null && UpdateDetectedType(endpoint.Node, data)) OnInterfaceModulesChanged(this.GetDomain());
+        }
+
+        private void RefreshZoneProperty(ZigBeeEndpoint endpoint)
+        {
+            if (iasZones.TryGetValue(endpoint.Node, out var zones))
+                PublishZoneProperty(endpoint, zones, GetZoneProperty(endpoint), null);
+        }
+
+        private string GetZoneProperty(ZigBeeEndpoint endpoint)
+        {
+            string address = endpoint.GetIeeeAddress().ToString();
+            ZigBeeNodeData data;
+            lock (modules) data = modules.Find(m => m.Address == address)?.CustomData as ZigBeeNodeData;
+            var type = CachedZoneType(endpoint.GetInputCluster(ZclIasZoneCluster.CLUSTER_ID)?.GetAttribute(ZclIasZoneCluster.ATTR_ZONETYPE));
+            return ZigBeeIasZones.Property(type, data, endpoint.EndpointId);
+        }
+
+        private void PublishZoneProperty(ZigBeeEndpoint endpoint, ZigBeeIasZones zones, string path, int? alarm)
+        {
+            string address = endpoint.GetIeeeAddress().ToString();
+            zones.Update(endpoint.EndpointId, path, alarm,
+                (key, level) => OnInterfacePropertyChanged(this.GetDomain(), address, "ZigBee Node", key, level));
+        }
+
+        internal void ReportZoneStatus(ZigBeeEndpoint endpoint, ushort value) =>
+            ReportZoneStatus(endpoint.GetIeeeAddress().ToString(), endpoint, value);
+
+        private void ReportZoneStatus(string address, ZigBeeEndpoint endpoint, ushort value)
+        {
+            void Publish(string propertyName, int reading) => OnInterfacePropertyChanged(this.GetDomain(), address, "ZigBee Node", propertyName, reading);
             var status = (IasZoneStatusBitmap)value;
             Publish("ZigBeeNode.ZoneStatus", value);
-            Publish(ModuleEvents.Status_Level, (status & (IasZoneStatusBitmap.ALARM_1 | IasZoneStatusBitmap.ALARM_2)) != 0 ? 1 : 0);
+            int alarm = (status & (IasZoneStatusBitmap.ALARM_1 | IasZoneStatusBitmap.ALARM_2)) != 0 ? 1 : 0;
+            string path = endpoint == null ? ModuleEvents.Sensor_Alarm : GetZoneProperty(endpoint);
+            if (path != ModuleEvents.Sensor_MotionDetect && path != ModuleEvents.Sensor_Flood)
+                Publish(ModuleEvents.Status_Level, alarm);
+            if (endpoint == null) Publish(ModuleEvents.Sensor_Alarm, alarm);
+            else
+            {
+                PublishZoneProperty(endpoint, iasZones.GetValue(endpoint.Node, _ => new ZigBeeIasZones()), path, alarm);
+                _ = ReadMissingZoneType(endpoint);
+            }
             Publish(ModuleEvents.Sensor_Tamper, (status & IasZoneStatusBitmap.TAMPER) != 0 ? 1 : 0);
             Publish("ZigBeeNode.BatteryLow", (status & IasZoneStatusBitmap.BATTERY) != 0 ? 1 : 0);
         }
@@ -1350,7 +1509,8 @@ namespace MIG.Interfaces.HomeAutomation
 
     internal sealed class ConBeeNetworkManager : ZigBeeNetworkManager, IZigBeeTransportReceive
     {
-        internal ConBeeNetworkManager(ZigbeeDongleConBee transport) : base(new ZigBeeIasTransport(transport)) { }
+        internal ConBeeNetworkManager(ZigbeeDongleConBee transport, Action<ZigBeeEndpoint, ushort> reportZoneStatus = null)
+            : base(new ZigBeeIasTransport(transport, reportZoneStatus)) { }
 
         void IZigBeeTransportReceive.ReceiveCommand(ZigBeeApsFrame frame)
         {

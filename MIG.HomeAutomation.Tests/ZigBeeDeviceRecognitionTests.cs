@@ -5,12 +5,15 @@ using System.Linq;
 using System.IO;
 using System.Xml.Serialization;
 using System.Threading.Tasks;
+using MIG.Config;
 using MIG.Interfaces.HomeAutomation;
 using MIG.Interfaces.HomeAutomation.Commons;
 using NUnit.Framework;
 using ZigbeeNet.Hardware.ConBee;
 using ZigBeeNet;
 using ZigBeeNet.Transport;
+using ZigBeeNet.ZCL.Clusters;
+using ZigBeeNet.ZCL.Clusters.IasZone;
 using ZigBeeNet.ZDO.Field;
 
 namespace MIG.HomeAutomation.Tests;
@@ -48,7 +51,7 @@ public class ZigBeeDeviceRecognitionTests
     [TestCase(0x0104, 0xFE01, "6,8,768", -1, ModuleTypes.Dimmer, "Unknown")]
     [TestCase(0x0104, 0xFE01, "6,2820", -1, ModuleTypes.Switch, null)]
     [TestCase(0x0104, 0xFE01, "8,1030", -1, ModuleTypes.Sensor, null)]
-    [TestCase(0x0104, 0x0006, "1,3", -1, ModuleTypes.Generic, null)]
+    [TestCase(0x0104, 0x0006, "1,3", -1, ModuleTypes.Remote, null)]
     public void UsesTheProfileInputClustersAndColorBitmap(int profile, int device, string inputs, int bitmap,
         ModuleTypes expected, string support)
     {
@@ -66,11 +69,110 @@ public class ZigBeeDeviceRecognitionTests
         void IZigBeeTransportTransmit.SendCommand(ZigBeeApsFrame frame) => Sent.Add(frame);
     }
 
+    [TestCase(false, ModuleTypes.Remote)]
+    [TestCase(true, ModuleTypes.Sensor)]
+    public void ExistingPhilipsDimmerUsesControllerEndpointAndPreservesAssignedType(bool manual, ModuleTypes expected)
+    {
+        var node = Node(new ConBeeNetworkManager(new ZigbeeDongleConBee(null)));
+        // Simple descriptors captured from both RWL021 remotes.
+        Endpoint(node, 2, 0x0104, 0x000C, 0, 1, 3, 15, 0xFC00).SetOutputClusterIds(new List<ushort> { 25 });
+        Endpoint(node, 1, 0xC05E, 0x0830, 0).SetOutputClusterIds(new List<ushort> { 0, 3, 4, 5, 6, 8 });
+        var driver = new Driver();
+        var data = new ZigBeeNodeData { Type = ModuleTypes.Sensor, DetectedType = ModuleTypes.Sensor,
+            TypeDetectedAutomatically = !manual, ManufacturerName = "Vendor", ModelIdentifier = "Remote" };
+        driver.GetModules().Add(new InterfaceModule { Address = node.IeeeAddress.ToString(), CustomData = data });
+        driver.AddNode(node);
+        Assert.That(data.DetectedType, Is.EqualTo(ModuleTypes.Remote));
+        Assert.That(data.Type, Is.EqualTo(expected));
+    }
+
+    [TestCase(0x0830, false, ModuleTypes.Generic)]
+    [TestCase(0x0840, true, ModuleTypes.Generic)]
+    [TestCase(0x0850, true, ModuleTypes.Generic)]
+    [TestCase(0x0830, true, ModuleTypes.Remote)]
+    public void RemoteRequiresAControllerDescriptorAndAnOutgoingCommand(int device, bool output, ModuleTypes expected)
+    {
+        var node = Node(new ConBeeNetworkManager(new ZigbeeDongleConBee(null)));
+        var ep = Endpoint(node, 1, 0xC05E, device, 0);
+        ep.SetOutputClusterIds(output ? new List<ushort> { 6 } : new List<ushort> { 25 });
+        Assert.That(ZigBeeDeviceRecognition.Classify(ep, null, out _), Is.EqualTo(expected));
+    }
+
+    [TestCase(0x010A, 6, ModuleTypes.Switch)]
+    [TestCase(0x0402, 0x0500, ModuleTypes.Sensor)]
+    public async Task RemoteEndpointDoesNotReplacePrimaryFunction(int device, int cluster, ModuleTypes expected)
+    {
+        var node = Node(new ConBeeNetworkManager(new ZigbeeDongleConBee(null)));
+        Endpoint(node, 1, 0xC05E, 0x0830, 0).SetOutputClusterIds(new List<ushort> { 6 });
+        Endpoint(node, 2, 0x0104, device, (ushort)cluster);
+        var data = new ZigBeeNodeData();
+        await new Driver().QueryNodeData(node, data, false);
+        Assert.That(data.Type, Is.EqualTo(expected));
+    }
+
     private sealed class Driver : ZigBee
     {
         internal readonly Dictionary<string, object> Events = new();
+        internal int ModuleChanges;
+        protected override void OnInterfaceModulesChanged(string domain) => ModuleChanges++;
         protected override void OnInterfacePropertyChanged(string domain, string source, string description, string path, object value)
             => Events[path] = value;
+    }
+
+    [TestCase(0x0015, ModuleTypes.DoorWindow)]
+    [TestCase(0x000D, ModuleTypes.Sensor)]
+    [TestCase(0x002A, ModuleTypes.Sensor)]
+    public async Task IasZoneRefinesTheDefaultSensorType(int zoneType, ModuleTypes expected)
+    {
+        var node = Node(new ConBeeNetworkManager(new ZigbeeDongleConBee(null)));
+        Endpoint(node, 1, 0x0104, 0x0302, 0x0402);
+        var zone = Endpoint(node, 3, 0x0104, 0x0402, 0x0500);
+        zone.GetInputCluster(0x0500).GetAttribute(ZclIasZoneCluster.ATTR_ZONETYPE).UpdateValue((ushort)zoneType);
+        var data = new ZigBeeNodeData();
+        var driver = new Driver();
+        await driver.QueryNodeData(node, data, false);
+        Assert.That(data.Type, Is.EqualTo(expected));
+        Assert.That(data.TypeDetectedAutomatically, Is.True);
+        Endpoint(node, 4, 0x0104, 0x010A, 6);
+        await driver.QueryNodeData(node, data, false);
+        Assert.That(data.Type, Is.EqualTo(ModuleTypes.Switch));
+    }
+
+    [TestCase(false, ModuleTypes.DoorWindow)]
+    [TestCase(true, ModuleTypes.Sensor)]
+    public async Task LateContactTypePreservesManualChoice(bool manual, ModuleTypes expected)
+    {
+        var node = Node(new ConBeeNetworkManager(new ZigbeeDongleConBee(null)));
+        var ep = Endpoint(node, 1, 0x0104, 0x0402, 0x0500);
+        var driver = new Driver();
+        var data = new ZigBeeNodeData { Type = manual ? ModuleTypes.Sensor : ModuleTypes.Generic };
+        var address = node.IeeeAddress.ToString();
+        driver.GetModules().Add(new InterfaceModule { Address = address, CustomData = data });
+        await driver.QueryNodeData(node, data, false);
+        Assert.That(data.Type, Is.EqualTo(ModuleTypes.Sensor));
+        var enrollment = new ZoneEnrollRequestCommand { SourceAddress = ep.GetEndpointAddress(), ZoneType = 0x0015 };
+        driver.ReceiveReport(address, enrollment, node);
+        driver.ReceiveReport(address, enrollment, node);
+        Assert.That(data.DetectedType, Is.EqualTo(ModuleTypes.DoorWindow));
+        Assert.That(driver.Events["ZigBeeNode.DetectedType"], Is.EqualTo("DoorWindow"));
+        Assert.That(data.Type, Is.EqualTo(expected));
+        Assert.That(data.TypeDetectedAutomatically, Is.EqualTo(!manual));
+        Assert.That(driver.ModuleChanges, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void PreviouslyIncludedAutomaticSensorUsesItsCachedContactTypeOnStartup()
+    {
+        var node = Node(new ConBeeNetworkManager(new ZigbeeDongleConBee(null)));
+        var ep = Endpoint(node, 1, 0x0104, 0x0402, 0x0500);
+        ep.GetInputCluster(0x0500).GetAttribute(ZclIasZoneCluster.ATTR_ZONETYPE).UpdateValue((ushort)0x0015);
+        var data = new ZigBeeNodeData { Type = ModuleTypes.Sensor, DetectedType = ModuleTypes.Sensor,
+            TypeDetectedAutomatically = true, ManufacturerName = "Vendor", ModelIdentifier = "Contact" };
+        var driver = new Driver();
+        driver.GetModules().Add(new InterfaceModule { Address = node.IeeeAddress.ToString(), CustomData = data });
+        driver.AddNode(node);
+        Assert.That(data.Type, Is.EqualTo(ModuleTypes.DoorWindow));
+        Assert.That(driver.ModuleChanges, Is.EqualTo(1));
     }
 
     [Test]

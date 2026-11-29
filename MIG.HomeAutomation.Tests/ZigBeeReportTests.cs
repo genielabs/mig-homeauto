@@ -2,6 +2,9 @@ using System.Collections.Generic;
 using MIG.Config;
 using MIG.Interfaces.HomeAutomation;
 using NUnit.Framework;
+using ZigbeeNet.Hardware.ConBee;
+using ZigBeeNet;
+using ZigBeeNet.ZCL;
 using ZigBeeNet.Serialization;
 using ZigBeeNet.ZCL.Field;
 using ZigBeeNet.ZCL.Clusters;
@@ -85,12 +88,80 @@ public class ZigBeeReportTests
     {
         var driver = new Driver();
         var expected = new (string, object)[] { ("ZigBeeNode.ZoneStatus", bits), ("Status.Level", alarm),
-            ("Sensor.Tamper", tamper), ("ZigBeeNode.BatteryLow", lowBattery) };
+            ("Sensor.Alarm", alarm), ("Sensor.Tamper", tamper), ("ZigBeeNode.BatteryLow", lowBattery) };
         driver.ReceiveReport(Address, new ZoneStatusChangeNotificationCommand { ZoneStatus = (ushort)bits });
         Assert.That(driver.Events, Is.EqualTo(expected));
         driver.Events.Clear();
         driver.Report(ZclIasZoneCluster.CLUSTER_ID, 2, 0, 0x19, (byte)bits, 0);
         Assert.That(driver.Events, Is.EqualTo(expected));
+    }
+
+    [TestCase(0x000D, "Sensor.MotionDetect")]
+    [TestCase(0x002A, "Sensor.Flood")]
+    public void KnownMotionAndWaterZonesReportAlarmAndRestoreWithoutGenericLevel(int zoneType, string property)
+    {
+        var driver = new Driver();
+        var manager = new ConBeeNetworkManager(new ZigbeeDongleConBee(null));
+        var node = new ZigBeeNode(manager, new IeeeAddress(Address), 0x1234);
+        var endpoint = new ZigBeeEndpoint(node, 1);
+        endpoint.SetInputClusterIds(new List<ushort> { ZclIasZoneCluster.CLUSTER_ID });
+        endpoint.GetInputCluster(ZclIasZoneCluster.CLUSTER_ID)
+            .GetAttribute(ZclIasZoneCluster.ATTR_ZONETYPE).UpdateValue((ushort)zoneType);
+        foreach (var alarm in new[] { 1, 0 })
+        {
+            driver.Events.Clear();
+            driver.ReportZoneStatus(endpoint, (ushort)alarm);
+            Assert.That(driver.Events, Is.EqualTo(new (string, object)[] {
+                ("ZigBeeNode.ZoneStatus", alarm), (property, alarm), ("Sensor.Tamper", 0), ("ZigBeeNode.BatteryLow", 0)
+            }));
+        }
+    }
+
+    [Test]
+    public void ZoneTypesAreEndpointScopedAndReclassifyAnActiveUnknownAlarm()
+    {
+        var driver = new Driver();
+        var manager = new ConBeeNetworkManager(new ZigbeeDongleConBee(null));
+        var node = new ZigBeeNode(manager, new IeeeAddress(Address), 0x1234);
+        var contact = new ZigBeeEndpoint(node, 1);
+        var motion = new ZigBeeEndpoint(node, 2);
+        foreach (var ep in new[] { contact, motion })
+        {
+            ep.SetInputClusterIds(new List<ushort> { 0x0500 });
+            node.AddEndpoint(ep);
+            driver.ReportZoneStatus(ep, 1);
+        }
+        Assert.That(driver.Events, Does.Contain(("Sensor.Alarm", 1)));
+        driver.Events.Clear();
+        driver.ReceiveReport(Address, new ZoneEnrollRequestCommand {
+            ZoneType = 0x0015, SourceAddress = contact.GetEndpointAddress()
+        }, node);
+        Assert.That(driver.Events, Does.Contain(("Sensor.DoorWindow", 1)));
+        Assert.That(driver.Events, Does.Not.Contain(("Sensor.Alarm", 0))); // EP 2 is still unclassified and active.
+        driver.Events.Clear();
+        driver.ReceiveReport(Address, new ReadAttributesResponse {
+            ClusterId = 0x0500, SourceAddress = motion.GetEndpointAddress(),
+            Records = new List<ReadAttributeStatusRecord> { new ReadAttributeStatusRecord(1) {
+                Status = ZclStatus.SUCCESS, AttributeValue = (ushort)0x000D
+            } }
+        }, node);
+        Assert.That(driver.Events, Is.EqualTo(new (string, object)[] { ("Sensor.Alarm", 0), ("Sensor.MotionDetect", 1) }));
+        var restored = new ZigBeeEndpoint(node, motion.EndpointId);
+        restored.SetDao(motion.GetDao());
+        driver.Events.Clear();
+        driver.ReportZoneStatus(restored, 0);
+        Assert.That(driver.Events, Does.Contain(("Sensor.MotionDetect", 0)));
+        Assert.That(driver.Events, Does.Not.Contain(("Sensor.DoorWindow", 0)));
+    }
+
+    [Test]
+    public void UnknownModelsAndOtherEndpointsDoNotInheritTheWaterMapping()
+    {
+        var data = new ZigBeeNodeData { ManufacturerName = "LUMI", ModelIdentifier = "lumi.sensor_wleak.aq1" };
+        Assert.That(ZigBeeIasZones.Property(null, data, 2), Is.EqualTo("Sensor.Alarm"));
+        Assert.That(ZigBeeIasZones.Property((ushort)0x010F, data, 1), Is.EqualTo("Sensor.Alarm"));
+        data.ModelIdentifier = "unknown";
+        Assert.That(ZigBeeIasZones.Property(null, data, 1), Is.EqualTo("Sensor.Alarm"));
     }
 
     [Test]
