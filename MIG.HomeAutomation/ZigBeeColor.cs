@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -92,8 +91,7 @@ namespace MIG.Interfaces.HomeAutomation
                 publish("Status.Level", level.Value);
             }
             if (!activeHue.HasValue || !activeSaturation.HasValue) return;
-            string hsb = string.Format(CultureInfo.InvariantCulture, "{0:0.######},{1:0.######},{2:R}",
-                activeHue.Value, activeSaturation.Value, level.Value);
+            string hsb = ColorHelper.FormatHsb(activeHue.Value, activeSaturation.Value, level.Value);
             if (hsb == publishedColor) return;
             publishedColor = hsb;
             publish("Status.ColorHsb", hsb);
@@ -382,7 +380,7 @@ namespace MIG.Interfaces.HomeAutomation
             double g = Clamp(t <= 66 ? 99.4708025861 * Math.Log(t) - 161.1195681661
                 : 288.1221695283 * Math.Pow(t - 60, -0.0755148492));
             double b = t >= 66 ? 255 : t <= 19 ? 0 : Clamp(138.5177312231 * Math.Log(t - 10) - 305.0447927307);
-            return HueSaturation(r, g, b);
+            return ColorHelper.HueSaturation(r, g, b);
         }
 
         // Inverse of the Wide RGB D65 matrix used by ZigBeeNet.ColorConverter.
@@ -396,16 +394,7 @@ namespace MIG.Interfaces.HomeAutomation
             if (max == 0) return (0, 0);
             double Gamma(double v) => v <= 0.0031308 ? 12.92 * v : 1.055 * Math.Pow(v, 1 / 2.4) - 0.055;
             r = Gamma(r / max); g = Gamma(g / max); b = Gamma(b / max);
-            return HueSaturation(r, g, b);
-        }
-
-        private static (double Hue, double Saturation) HueSaturation(double r, double g, double b)
-        {
-            double max = Math.Max(r, Math.Max(g, b));
-            double delta = max - Math.Min(r, Math.Min(g, b));
-            if (delta < 0.000001) return (0, 0);
-            double h = r >= g && r >= b ? (g - b) / delta : g >= b ? 2 + (b - r) / delta : 4 + (r - g) / delta;
-            return ((h + 6) % 6 / 6, delta / max);
+            return ColorHelper.HueSaturation(r, g, b);
         }
     }
 }

@@ -26,6 +26,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -129,7 +130,8 @@ namespace MIG.Interfaces.HomeAutomation
             AssociationGroup_GetInfo,
             AssociationGroup_GetCommandList,
             MultiChannelAssociation_GetGroupCount,
-            MultiChannelAssociation_Get
+            MultiChannelAssociation_Get,
+            Control_ColorHsb
         }
 
         // Z-Wave specific events
@@ -175,6 +177,8 @@ namespace MIG.Interfaces.HomeAutomation
         private ZWaveController controller;
         private readonly ConcurrentDictionary<string, Lazy<ResponseText>> pendingNodeReads =
             new ConcurrentDictionary<string, Lazy<ResponseText>>();
+        private readonly ConditionalWeakTable<ZWaveNode, ConcurrentDictionary<int, ZWaveColor>> colorStates =
+            new ConditionalWeakTable<ZWaveNode, ConcurrentDictionary<int, ZWaveColor>>();
 
         private byte lastRemovedNode;
         private byte lastAddedNode;
@@ -266,6 +270,11 @@ namespace MIG.Interfaces.HomeAutomation
 
                         }
                     }
+                    if (IsColorTunableSwitch(node) && ColorState(node, 0).HasRgb)
+                    {
+                        module.Description = "Color Switch";
+                        module.CustomData.Type = ModuleTypes.Color;
+                    }
                     modules.Add(module);
                 }
             }
@@ -294,6 +303,8 @@ namespace MIG.Interfaces.HomeAutomation
             ZWaveNode node = nodeNumber > 0 ? controller.GetNode(nodeNumber) : null;
             switch (command)
             {
+                case Commands.Control_ColorHsb:
+                    return ControlColor(node, request.GetOption(0));
                 case Commands.ZWavePlusInfo_Get:
                     return ReadNodeReport(node, PlusInfoReport, () => ZWavePlusInfo.Get(node));
                 case Commands.MultiChannelAssociation_GetGroupCount:
@@ -775,6 +786,9 @@ namespace MIG.Interfaces.HomeAutomation
             {
                 //ZWaveNode node = _controller.GetDevice ((byte)int.Parse (nodeid));
                 OnInterfacePropertyChanged(this.GetDomain(), nodeId, "ZWave Node", eventParameter, eventValue);
+                if (node != null && eventParameter == ModuleEvents.Status_Level &&
+                    double.TryParse(eventValue, NumberStyles.Float, CultureInfo.InvariantCulture, out double brightness))
+                    ObserveColorLevel(node, 0, brightness);
             }
             //
             return returnValue;
@@ -1020,7 +1034,18 @@ namespace MIG.Interfaces.HomeAutomation
                         break;
                     case EventParameter.NodeInfo:
                         eventPath = EventPath_NodeInfo;
+                        if (Supports(eventData.Node, CommandClass.ColorSwitch))
+                            ColorSwitch.GetSupportedComponents(eventData.Node);
                         break;
+                    case EventParameter.ColorSwitchSupportedReport:
+                        HandleColorCapabilities(eventData.Node, eventData.Instance, (ColorSwitchSupportedReport)eventValue);
+                        continue;
+                    case EventParameter.ColorSwitchReport:
+                        var colorNode = eventData.Node;
+                        int endpoint = eventData.Instance;
+                        ColorState(colorNode, endpoint).ObserveColor((ColorSwitchReport)eventValue,
+                            value => PublishColor(colorNode, endpoint, value));
+                        continue;
                     case EventParameter.RoutingInfo:
                         eventPath = EventPath_RoutingInfo;
                         break;
@@ -1135,30 +1160,15 @@ namespace MIG.Interfaces.HomeAutomation
                         break;
                     case EventParameter.Basic:
                         eventPath = EventPath_Basic;
-                    {
-                        double normalizedLevel = GetNormalizedValue((double) eventValue);
-                        OnInterfacePropertyChanged(this.GetDomain(), eventData.Node.Id.ToString(), "ZWave Node",
-                            ModuleEvents.Status_Level + (eventData.Instance == 0 ? "" : "." + eventData.Instance), normalizedLevel.ToString(CultureInfo.InvariantCulture));
-                    }
-                        SetNodeLevel(eventData.Node, Convert.ToByte((double) eventValue));
+                        PublishLevelReport(eventData.Node, eventData.Instance, (double)eventValue);
                         break;
                     case EventParameter.SwitchBinary:
                         eventPath = EventPath_SwitchBinary;
-                    {
-                        double normalizedLevel = GetNormalizedValue((double) eventValue);
-                        OnInterfacePropertyChanged(this.GetDomain(), eventData.Node.Id.ToString(), "ZWave Node",
-                            ModuleEvents.Status_Level + (eventData.Instance == 0 ? "" : "." + eventData.Instance), normalizedLevel.ToString(CultureInfo.InvariantCulture));
-                    }
-                        SetNodeLevel(eventData.Node, Convert.ToByte((double) eventValue));
+                        PublishLevelReport(eventData.Node, eventData.Instance, (double)eventValue);
                         break;
                     case EventParameter.SwitchMultilevel:
                         eventPath = EventPath_SwitchMultilevel;
-                    {
-                        double normalizedLevel = GetNormalizedValue((double) eventValue);
-                        OnInterfacePropertyChanged(this.GetDomain(), eventData.Node.Id.ToString(), "ZWave Node",
-                            ModuleEvents.Status_Level + (eventData.Instance == 0 ? "" : "." + eventData.Instance), normalizedLevel.ToString(CultureInfo.InvariantCulture));
-                    }
-                        SetNodeLevel(eventData.Node, Convert.ToByte((double) eventValue));
+                        PublishLevelReport(eventData.Node, eventData.Instance, (double)eventValue);
                         break;
                     case EventParameter.ThermostatMode:
                         eventPath = "Thermostat.Mode";
@@ -1284,6 +1294,116 @@ namespace MIG.Interfaces.HomeAutomation
 
                 OnInterfacePropertyChanged(this.GetDomain(), eventData.Node.Id.ToString(), "ZWave Node", eventPath, eventValue);
             }
+        }
+
+        private ZWaveColor ColorState(ZWaveNode node, int endpoint) =>
+            colorStates.GetOrCreateValue(node).GetOrAdd(endpoint, _ => new ZWaveColor());
+
+        private static bool IsColorTunableSwitch(ZWaveNode node)
+        {
+            // 0x02 identifies Color Tunable in both switch generic device classes.
+            return node.ProtocolInfo.SpecificType == 0x02 &&
+                (node.ProtocolInfo.GenericType == (byte)GenericType.SwitchMultilevel ||
+                 node.ProtocolInfo.GenericType == (byte)GenericType.SwitchBinary);
+        }
+
+        private static bool Supports(ZWaveNode node, CommandClass commandClass)
+        {
+            bool ContainsSupported(byte[] frame, int offset)
+            {
+                for (int i = offset; frame != null && i < frame.Length; i++)
+                {
+                    if (frame[i] == 0xef) break; // Command classes after the mark are controlled.
+                    if (frame[i] == (byte)commandClass) return true;
+                    if (frame[i] >= 0xf1) i++; // Skip the rest of the extended command class ID.
+                }
+                return false;
+            }
+            return ContainsSupported(node.NodeInformationFrame, 3) ||
+                ContainsSupported(node.SecuredNodeInformationFrame, 0);
+        }
+
+        private void HandleColorCapabilities(ZWaveNode node, int endpoint, ColorSwitchSupportedReport report)
+        {
+            var state = ColorState(node, endpoint);
+            bool previousRgb = state.HasRgb;
+            state.SetSupported(report);
+            if (endpoint == 0 && IsColorTunableSwitch(node) && previousRgb != state.HasRgb)
+                OnInterfaceModulesChanged(this.GetDomain());
+            if (!state.HasRgb) return;
+            if (endpoint == 0 && !state.Level.HasValue) ReadLightLevel(node);
+            foreach (var channel in ZWaveColor.RgbComponents)
+                ColorSwitch.Get(node, channel, (byte)endpoint);
+        }
+
+        private void PublishLevelReport(ZWaveNode node, int endpoint, double raw)
+        {
+            double level = GetNormalizedValue(raw);
+            if (endpoint == 0) SetNodeLevel(node, Convert.ToByte(raw));
+            OnInterfacePropertyChanged(this.GetDomain(), node.Id.ToString(), "ZWave Node",
+                GetIndexedParameterPath(ModuleEvents.Status_Level, endpoint), level.ToString(CultureInfo.InvariantCulture));
+            ObserveColorLevel(node, endpoint, level);
+        }
+
+        private void ObserveColorLevel(ZWaveNode node, int endpoint, double level) =>
+            ColorState(node, endpoint).ObserveLevel(level, value => PublishColor(node, endpoint, value));
+
+        private void PublishColor(ZWaveNode node, int endpoint, string hsb) =>
+            OnInterfacePropertyChanged(this.GetDomain(), node.Id.ToString(), "ZWave Node",
+                GetIndexedParameterPath(ModuleEvents.Status_ColorHsb, endpoint), hsb);
+
+        private ResponseStatus ControlColor(ZWaveNode node, string options)
+        {
+            if (node == null) return new ResponseStatus(Status.Error, "Unknown Z-Wave node.");
+            if (!ZWaveColor.TryParse(options, out double hue, out double saturation, out double brightness, out byte duration))
+                return new ResponseStatus(Status.Error, "Expected H,S,B (0–1) with an optional transition in seconds (0–7620).");
+            var state = ColorState(node, 0);
+            var channels = state.MakeColor(hue, saturation);
+            if (channels == null)
+            {
+                if (state.HasCapabilities || !Supports(node, CommandClass.ColorSwitch))
+                    return new ResponseStatus(Status.Error, "The node does not support RGB color control.");
+                ColorSwitch.GetSupportedComponents(node);
+                return new ResponseStatus(Status.Error, "The node's color capabilities are being read. Try again shortly.");
+            }
+
+            int revision = state.BeginControl();
+            int version = node.GetCommandClass(CommandClass.ColorSwitch)?.Version ?? 0;
+            bool multilevel = Supports(node, CommandClass.SwitchMultilevel);
+            bool binary = !multilevel && Supports(node, CommandClass.SwitchBinary);
+            int level = binary ? (brightness > 0 ? 0xff : 0)
+                : Math.Min(99, (int)Math.Round(brightness * 100, MidpointRounding.AwayFromZero));
+            bool changeLevel = state.Level != GetNormalizedValue(level);
+
+            ColorSwitch.Set(node, channels, version >= 2 ? duration : (byte?)null);
+            if (changeLevel)
+            {
+                if (multilevel) SwitchMultilevel.Set(node, level);
+                else if (binary) SwitchBinary.Set(node, level);
+                else Basic.Set(node, (byte)level);
+            }
+            int delay = version < 2 ? 1 : duration <= 0x7f ? duration : (duration - 0x7f) * 60;
+            _ = ReadColorAfterTransition();
+            return new ResponseStatus(Status.Ok);
+
+            async Task ReadColorAfterTransition()
+            {
+                try
+                {
+                    if (delay != 0) await Task.Delay(TimeSpan.FromSeconds(delay)).ConfigureAwait(false);
+                    if (!state.IsCurrent(revision) || controller.GetNode(node.Id) != node) return;
+                    if (changeLevel) ReadLightLevel(node);
+                    foreach (var channel in ZWaveColor.RgbComponents) ColorSwitch.Get(node, channel);
+                }
+                catch (Exception e) { MigService.Log.Debug($"Could not refresh Z-Wave light {node.Id}: {e.Message}"); }
+            }
+        }
+
+        private static void ReadLightLevel(ZWaveNode node)
+        {
+            if (Supports(node, CommandClass.SwitchMultilevel)) SwitchMultilevel.Get(node);
+            else if (Supports(node, CommandClass.SwitchBinary)) SwitchBinary.Get(node);
+            else Basic.Get(node);
         }
 
         private ResponseText ReadGroupReport(ZWaveNode node, MigInterfaceCommand request, string path,

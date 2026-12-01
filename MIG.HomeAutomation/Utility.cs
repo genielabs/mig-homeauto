@@ -1,9 +1,23 @@
 using System;
+using System.Globalization;
 
 namespace MIG.Interfaces.HomeAutomation
 {
     public static class ColorHelper
     {
+        internal static (double Hue, double Saturation) HueSaturation(double r, double g, double b)
+        {
+            double max = Math.Max(r, Math.Max(g, b));
+            double delta = max - Math.Min(r, Math.Min(g, b));
+            if (delta < 0.000001) return (0, 0);
+            double h = r >= g && r >= b ? (g - b) / delta : g >= b ? 2 + (b - r) / delta : 4 + (r - g) / delta;
+            return ((h + 6) % 6 / 6, delta / max);
+        }
+
+        internal static string FormatHsb(double hue, double saturation, double brightness) =>
+            string.Format(CultureInfo.InvariantCulture, "{0:0.######},{1:0.######},{2:R}",
+                hue, saturation, brightness);
+
         public struct RGB
         {
             private byte _r;
