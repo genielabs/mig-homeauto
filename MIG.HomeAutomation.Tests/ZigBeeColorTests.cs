@@ -28,9 +28,13 @@ public class ZigBeeColorTests
     private sealed class Driver : ZigBee
     {
         internal readonly ConcurrentDictionary<string, object> Events = new();
+        internal readonly ConcurrentQueue<(string Path, object Value)> History = new();
         internal Driver(ZigBeeNetworkManager manager) : base(manager) { }
         protected override void OnInterfacePropertyChanged(string domain, string source, string description, string path, object value)
-            => Events[path] = value;
+        {
+            History.Enqueue((path, value));
+            Events[path] = value;
+        }
     }
 
     private Transport radio = null!;
@@ -189,20 +193,20 @@ public class ZigBeeColorTests
         ExpectEvent("Status.ColorHsb.3", "0.5,1,1");
         Report(3, "00001000", 6); // off, followed by remembered brightness
         Report(3, "0000207F", 8);
-        Assert.That(driver.Events["Status.ColorHsb.3"], Is.EqualTo("0.5,1,0"));
+        Assert.That(driver.Events["Status.ColorHsb.3"], Is.EqualTo("0.5,1,1"));
         Assert.That(driver.Events["Status.Level.3"], Is.EqualTo(0d));
         Assert.That(driver.Events["Status.Level"], Is.EqualTo(1d));
         Report(3, "00002000");
-        Assert.That(driver.Events["Status.ColorHsb.3"], Is.EqualTo("0,1,0"));
+        Assert.That(driver.Events["Status.ColorHsb.3"], Is.EqualTo("0,1,1"));
         Report(1, "070021FFFF");
         Assert.That(driver.Events["Status.ColorTemperature"], Is.EqualTo(4000));
         Report(3, "0300210070");
-        Assert.That(driver.Events["Status.ColorHsb.3"], Is.EqualTo("0,1,0"));
+        Assert.That(driver.Events["Status.ColorHsb.3"], Is.EqualTo("0,1,1"));
         Report(3, "0400210050");
-        Assert.That(driver.Events["Status.ColorHsb.3"], Is.Not.EqualTo("0,1,0"));
+        Assert.That(driver.Events["Status.ColorHsb.3"], Is.Not.EqualTo("0,1,1"));
         Report(3, "00001001", 6);
         Assert.That(driver.Events["Status.Level.3"], Is.EqualTo(0.5));
-        Assert.That((string)driver.Events["Status.ColorHsb.3"], Does.EndWith(",0.5"));
+        Assert.That((string)driver.Events["Status.ColorHsb.3"], Does.EndWith(",1"));
     }
 
     [Test]
@@ -264,10 +268,11 @@ public class ZigBeeColorTests
         manager.ReceiveCommand(new ZigBeeApsFrame { SourceAddress = node.NetworkAddress, SourceEndpoint = 1,
             DestinationEndpoint = 1, Profile = 0x0104, Cluster = 8,
             Payload = Convert.FromHexString($"18{read.Payload[1]:X2}0100000020FE") });
-        ExpectEvent("Status.ColorHsb", "0.5,1,0");
+        ExpectEvent("Status.Level", 0d);
+        Assert.That(driver.Events.ContainsKey("Status.ColorHsb"), Is.False);
         Report(1, "00001001", 6);
         ExpectEvent("Status.Level", 0.5);
-        ExpectEvent("Status.ColorHsb", "0.5,1,0.5");
+        Assert.That(driver.Events.ContainsKey("Status.ColorHsb"), Is.False);
     }
 
     [Test]
@@ -290,7 +295,7 @@ public class ZigBeeColorTests
         void Publish(string key, object value) => events[key] = value;
         state.ObserveLevel(6, true, Publish);
         state.ObserveLevel(8, (byte)127, Publish);
-        var revision = state.BeginControl(out int power, out int level);
+        var revision = state.BeginControl(ZigBee.Commands.Control_Level, out int power, out int level);
         state.ObserveLevel(8, (byte)180, Publish);
         state.PublishExpected(revision, power, level, ZigBee.Commands.Control_Level, 1, null, Publish);
         Assert.That(events["Status.Level"], Is.EqualTo(180 / 254d));
@@ -309,7 +314,7 @@ public class ZigBeeColorTests
         state.ObserveLevel(8, (byte)178, Publish);
         for (int toggle = 0; toggle < 2; toggle++)
         {
-            var revision = state.BeginControl(out int power, out int level);
+            var revision = state.BeginControl(ZigBee.Commands.Control_Toggle, out int power, out int level);
             state.PublishExpected(revision, power, level, ZigBee.Commands.Control_Toggle, null, null, Publish);
         }
         Assert.That(levels, Is.EqualTo(new[] { 178 / 254d, 0d, 178 / 254d }));
@@ -339,7 +344,111 @@ public class ZigBeeColorTests
             Exchange(1, "000000", "010000001001", 6);
         }
         Exchange(1, "0000000100", "0100000020A0" + (remaining == "010086" ? remaining : "010000210000"), 8);
-        ExpectEvent("Status.ColorHsb", FormattableString.Invariant($"0.5,1,{160 / 254d:R}"));
         ExpectEvent("Status.Level", 160 / 254d);
+        string retained = FormattableString.Invariant($"0.5,1,{178 / 254d:R}");
+        Assert.That(driver.History.Where(e => e.Path == "Status.ColorHsb").Select(e => e.Value), Is.EqualTo(new[] { retained }));
+
+        Report(1, "00002012", 8); // a delayed intermediate sample after the final confirmation
+        Report(1, "00002012", 8);
+        Report(1, "00002012", 8);
+        ReplyLevel(1, 160);
+        ExpectEvent("Status.Level", 160 / 254d);
+        Assert.That(driver.History.Where(e => e.Path == "Status.ColorHsb").Select(e => e.Value), Is.EqualTo(new[] { retained }));
+        Report(1, "0000207F", 8); // independently confirmed physical dimming
+        ReplyLevel(1, 127);
+        ExpectEvent("Status.ColorHsb", "0.5,1,0.5");
+    }
+
+    [TestCase("Control.Level/0")]
+    [TestCase("Control.ColorHsb/0,1,0,0.4")]
+    public async Task ExplicitZeroSurvivesRememberedCurrentLevelBeforeOffReport(string command)
+    {
+        Report(1, "0000207F010020FE");
+        ReplyLevel(1, 127);
+        ExpectEvent("Status.ColorHsb", "0.5,1,0.5");
+        bool rgb = command.StartsWith("Control.ColorHsb");
+        var request = Command(command);
+        Exchange(1, "04000400", "0B0400", 8);
+        if (rgb) Exchange(1, "07", "0B0700");
+        Assert.That((await request.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        if (!rgb) ExpectEvent("Status.ColorHsb", "0.5,1,0");
+        Report(1, "0000207F", 8);
+        Report(1, "00001000", 6);
+        Exchange(1, "000000", "010000001000", 6);
+        if (rgb) Exchange(1, "000800", "010800003000000000200001000020FE");
+        ExpectEvent("Status.ColorHsb", rgb ? "0,1,0" : "0.5,1,0");
+        Assert.That(driver.History.Where(e => e.Path == "Status.ColorHsb").Select(e => e.Value),
+            Is.EqualTo(new[] { "0.5,1,0.5", rgb ? "0,1,0" : "0.5,1,0" }));
+    }
+
+    [Test]
+    public void FirstReadAfterUnconfirmedPowerTransitionEstablishesItsBaseline()
+    {
+        var state = new ZigBeeColor(node.GetEndpoint(1));
+        var colors = new List<string>();
+        void Publish(string key, object value) { if (key == "Status.ColorHsb") colors.Add((string)value); }
+        state.ObserveLevel(6, true, Publish);
+        state.ObserveLevel(8, (byte)127, Publish);
+        state.Apply(new (ushort,object)[] { (0, (byte)127), (1, (byte)254) }, Publish);
+        int revision = state.BeginControl(ZigBee.Commands.Control_On, out _, out _);
+        state.ObserveLevel(8, (byte)20, Publish);
+        state.EndControl(revision); // No valid CurrentLevel was available in the confirmation window.
+        state.ObserveLevel(8, (byte)160, Publish, fromRead: true);
+        Assert.That(colors, Is.EqualTo(new[] { "0.5,1,0.5" }));
+        state.ObserveLevel(8, (byte)254, Publish, fromRead: true);
+        Assert.That(colors, Is.EqualTo(new[] { "0.5,1,0.5", "0.5,1,1" }));
+    }
+
+    [Test]
+    public async Task OffAndOnPreserveAnExplicitZeroColorBrightness()
+    {
+        Report(1, "0000207F010020FE");
+        ReplyLevel(1, 127);
+        ExpectEvent("Status.ColorHsb", "0.5,1,0.5");
+
+        var off = Command("Control.Off");
+        Exchange(1, "00", "0B0000", 6);
+        Assert.That((await off.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        ExpectEvent("Status.Level", 0d);
+        Report(1, "00001000", 6);
+        Report(1, "00002001", 8);
+        Exchange(1, "000000", "010000001000", 6);
+        Assert.That(driver.History.Count(e => e.Path == "Status.ColorHsb"), Is.EqualTo(1));
+
+        var zero = Command("Control.Level/0");
+        Exchange(1, "04000400", "0B0400", 8);
+        Assert.That((await zero.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        ExpectEvent("Status.ColorHsb", "0.5,1,0");
+        Exchange(1, "000000", "010000001000", 6);
+
+        var on = Command("Control.On");
+        Exchange(1, "01", "0B0100", 6);
+        Assert.That((await on.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        ExpectEvent("Status.Level", 0.5);
+        Exchange(1, "000000", "010000001001", 6);
+        Exchange(1, "0000000100", "0100000020FE010000210000", 8);
+        ExpectEvent("Status.Level", 1d); // Wait for the settled read, distinct from the prediction.
+        Assert.That(driver.History.Count(e => e.Path == "Status.ColorHsb"), Is.EqualTo(2));
+
+        // The lamp is already at full brightness, so this HSB command sends only chroma.
+        var rgb = Command("Control.ColorHsb/0,1,1,0");
+        Exchange(1, "07", "0B0700");
+        ReplyLevel(1, 254);
+        Exchange(1, "000800", "010800003000000000200001000020FE");
+        Assert.That((await rgb.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        ExpectEvent("Status.ColorHsb", "0,1,1");
+    }
+
+    [Test]
+    public async Task ColorOnlyEndpointReadsBackChromaAfterExplicitHsb()
+    {
+        var ep = new ZigBeeEndpoint(node, 1) { ProfileId = 0x0104, DeviceId = 0x010D };
+        ep.SetInputClusterIds(new List<ushort> { 768 });
+        node.AddEndpoint(ep);
+        var rgb = Command("Control.ColorHsb/0,1,0.5,0");
+        Exchange(1, "07", "0B0700");
+        Exchange(1, "000800", "010800003000000000200001000020FE");
+        Assert.That((await rgb.WaitAsync(Timeout)).Status, Is.EqualTo(Status.Ok));
+        ExpectEvent("Status.ColorHsb", "0,1,0.5");
     }
 }

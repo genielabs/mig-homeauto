@@ -23,20 +23,28 @@ namespace MIG.Interfaces.HomeAutomation
         private bool? on;
         private double? reportedLevel;
         private double? expectedLevel, lastOnLevel;
-        private double? activeHue, activeSaturation, publishedLevel;
+        private bool verifyLevelAfterPower, verifyingLevel, settingZeroBrightness;
+        private double? powerLevel, lastVerificationAttempt;
+        private double? activeHue, activeSaturation, colorBrightness, publishedLevel;
         private string publishedColor;
         private int powerRevision, levelRevision, colorRevision;
         private int controlRevision;
+        private ZigBee.Commands? currentControl;
         private readonly ZigBeeEndpoint endpoint;
+        private readonly Func<bool> connected;
         private readonly SemaphoreSlim refresh = new SemaphoreSlim(1);
         private readonly bool rgbByDescriptor;
 
-        internal ZigBeeColor(ZigBeeEndpoint endpoint)
+        internal ZigBeeColor(ZigBeeEndpoint endpoint, Func<bool> connected = null)
         {
             this.endpoint = endpoint;
+            this.connected = connected;
             ZigBeeDeviceRecognition.Classify(endpoint, null, out var support);
             rgbByDescriptor = support == "Color" || support == "ColorAndTemperature";
         }
+
+        private bool ChangingPower => currentControl == ZigBee.Commands.Control_On ||
+            currentControl == ZigBee.Commands.Control_Off || currentControl == ZigBee.Commands.Control_Toggle;
 
         private double? EffectiveLevel
         {
@@ -55,13 +63,28 @@ namespace MIG.Interfaces.HomeAutomation
                 Math.Round(level * 254) == Math.Round(value * 254);
         }
 
-        internal bool ObserveLevel(ushort cluster, object value, Action<string, object> publish)
+        internal bool ObserveLevel(ushort cluster, object value, Action<string, object> publish, bool fromRead = false)
         {
             lock (stateLock)
             {
+                var previousBrightness = colorBrightness;
                 if (cluster == ZclOnOffCluster.CLUSTER_ID && value is bool state)
                 {
                     powerRevision++;
+                    if (state && on == false && !currentControl.HasValue && connected != null &&
+                        endpoint.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) != null)
+                    {
+                        // A physical power-on can fade just like a commanded one.
+                        int revision = BeginControl(ZigBee.Commands.Control_On, out _, out _);
+                        _ = ConfirmPowerChange(revision, publish);
+                    }
+                    if (state && !on.HasValue && !ChangingPower && !colorBrightness.HasValue)
+                    {
+                        // Initial attributes can arrive in either order.
+                        if (reportedLevel > 0) colorBrightness = reportedLevel;
+                        else if (endpoint.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) == null)
+                            colorBrightness = 1d;
+                    }
                     if (state && on == false && reportedLevel == 0) reportedLevel = null;
                     on = state;
                     if (!state || expectedLevel == 0 || endpoint.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) == null)
@@ -70,41 +93,75 @@ namespace MIG.Interfaces.HomeAutomation
                 else if (cluster == ZclLevelControlCluster.CLUSTER_ID && value is byte brightness && brightness < 255)
                 {
                     levelRevision++;
+                    var previous = reportedLevel;
                     reportedLevel = brightness / 254d;
+                    bool explicitLevel = currentControl == ZigBee.Commands.Control_Level ||
+                        currentControl == ZigBee.Commands.Control_ColorHsb;
+                    if (!ChangingPower && on != false && EffectiveLevel.HasValue)
+                    {
+                        // Reports from a power fade may still be in transit after its final read.
+                        // Verify a different CurrentLevel before interpreting it as physical dimming.
+                        if (verifyLevelAfterPower && fromRead)
+                        {
+                            lastVerificationAttempt = null;
+                            if (!powerLevel.HasValue) powerLevel = reportedLevel;
+                            else if (brightness > 0 && reportedLevel != powerLevel)
+                            {
+                                colorBrightness = reportedLevel;
+                                verifyLevelAfterPower = false;
+                            }
+                        }
+                        else if (explicitLevel ? !settingZeroBrightness || brightness == 0 || fromRead :
+                            !verifyLevelAfterPower && brightness > 0 && reportedLevel != previous)
+                            colorBrightness = reportedLevel;
+                    }
                     // CurrentLevel can remain nonzero while the lamp is switching off.
                     if (on != false && expectedLevel != 0) expectedLevel = null;
                 }
                 else return false;
-                PublishState(publish);
+                PublishLevel(publish);
+                if (previousBrightness != colorBrightness) PublishColor(publish);
                 return true;
             }
         }
 
-        private void PublishState(Action<string, object> publish)
+        private void PublishLevel(Action<string, object> publish)
         {
             var level = expectedLevel ?? EffectiveLevel;
-            if (!level.HasValue) return;
             if (level > 0) lastOnLevel = level;
-            if (publishedLevel != level)
+            if (level.HasValue && publishedLevel != level)
             {
                 publishedLevel = level;
                 publish("Status.Level", level.Value);
             }
-            if (!activeHue.HasValue || !activeSaturation.HasValue) return;
-            string hsb = ColorHelper.FormatHsb(activeHue.Value, activeSaturation.Value, level.Value);
+        }
+
+        private void PublishColor(Action<string, object> publish)
+        {
+            if (!activeHue.HasValue || !activeSaturation.HasValue || !colorBrightness.HasValue) return;
+            string hsb = ColorHelper.FormatHsb(activeHue.Value, activeSaturation.Value, colorBrightness.Value);
             if (hsb == publishedColor) return;
             publishedColor = hsb;
             publish("Status.ColorHsb", hsb);
         }
 
-        internal int BeginControl(out int powerVersion, out int levelVersion)
+        internal int BeginControl(ZigBee.Commands command, out int powerVersion, out int levelVersion, double? brightness = null)
         {
             lock (stateLock)
             {
                 powerVersion = powerRevision;
                 levelVersion = levelRevision;
+                currentControl = command;
+                settingZeroBrightness = brightness == 0;
+                verifyLevelAfterPower = ChangingPower;
+                powerLevel = lastVerificationAttempt = null;
                 return ++controlRevision;
             }
+        }
+
+        internal void EndControl(int revision)
+        {
+            lock (stateLock) { if (revision == controlRevision) currentControl = null; }
         }
 
         internal void PublishExpected(int revision, int powerVersion, int levelVersion, ZigBee.Commands command,
@@ -113,7 +170,18 @@ namespace MIG.Interfaces.HomeAutomation
             lock (stateLock)
             {
                 // A newer command or a device observation received before the acknowledgement wins.
-                if (revision != controlRevision || powerVersion != powerRevision || levelVersion != levelRevision) return;
+                if (revision != controlRevision) return;
+                if (command == ZigBee.Commands.Control_Level || command == ZigBee.Commands.Control_ColorHsb)
+                {
+                    if (levelVersion == levelRevision || target == 0)
+                        colorBrightness = target;
+                    if (command == ZigBee.Commands.Control_ColorHsb) return; // Publish with the confirmed chroma.
+                }
+                if (powerVersion != powerRevision || levelVersion != levelRevision)
+                {
+                    if (command == ZigBee.Commands.Control_Level) PublishColor(publish);
+                    return;
+                }
                 bool? wasOn = expectedLevel.HasValue ? expectedLevel.Value > 0 : on;
                 if (!wasOn.HasValue && remembered?.LastLevel > 0) wasOn = remembered.Level > 0;
                 if (command == ZigBee.Commands.Control_Toggle && !wasOn.HasValue) return;
@@ -130,30 +198,37 @@ namespace MIG.Interfaces.HomeAutomation
                 // Discard older in-flight reads. Fresh reports and post-command reads still take precedence.
                 powerRevision++;
                 levelRevision++;
-                PublishState(publish);
+                PublishLevel(publish);
+                if (command == ZigBee.Commands.Control_Level) PublishColor(publish);
             }
         }
 
         // On/Off commands use the lamp's own fade time. An acknowledgement can arrive
         // while CurrentLevel is still near zero, with no subsequent attribute report.
-        internal async Task ConfirmPowerChange(int revision, Func<bool> connected, Action<string, object> publish)
+        internal async Task ConfirmPowerChange(int revision, Action<string, object> publish)
+        {
+            try { await ReadPowerTransition(revision, publish).ConfigureAwait(false); }
+            finally { EndControl(revision); }
+        }
+
+        private async Task ReadPowerTransition(int revision, Action<string, object> publish)
         {
             int delayMs = 500;
             double? previous = null;
             for (int attempt = 0; attempt < 5; attempt++)
             {
                 await Task.Delay(delayMs).ConfigureAwait(false);
-                if (revision != Volatile.Read(ref controlRevision) || !connected()) return;
+                if (revision != Volatile.Read(ref controlRevision) || connected?.Invoke() == false) return;
                 int? remaining = null;
                 double? sample = null;
-                await RefreshLevel(publish, true, attempt == 0, (level, time) =>
+                await RefreshLevel(publish, true, false, (level, time) =>
                 {
                     sample = level;
                     remaining = time;
                     // The expected level is the fade target. Only reconcile it with a
                     // settled sample, or with the last available read if timing is unknown.
                     return time == 0 || (time == null && previous == level) || attempt == 4;
-                }).ConfigureAwait(false);
+                }, revision).ConfigureAwait(false);
                 if (remaining == 0 || (remaining == null && sample.HasValue && sample == previous)) return;
                 lock (stateLock) { if (on == false) return; }
                 previous = sample;
@@ -165,13 +240,35 @@ namespace MIG.Interfaces.HomeAutomation
 
         // Read only missing channels on spontaneous reports. A newer report wins over
         // an in-flight read, including when an OFF arrives while reading CurrentLevel.
+        private bool NeedsVerification => verifyLevelAfterPower && !ChangingPower && on == true &&
+            reportedLevel > 0 && reportedLevel != powerLevel && reportedLevel != lastVerificationAttempt;
+
         internal async Task<bool> RefreshLevel(Action<string, object> publish, bool force = false, bool fetchMissingColor = false,
-            Func<double, int?, bool> transitionSample = null)
+            Func<double, int?, bool> transitionSample = null, int? control = null)
         {
+            bool verify = false;
+            lock (stateLock)
+            {
+                if (!force && NeedsVerification)
+                {
+                    if (verifyingLevel) return false;
+                    verifyingLevel = verify = true;
+                    force = true;
+                    control = controlRevision;
+                }
+            }
             if (force) await refresh.WaitAsync().ConfigureAwait(false);
             else if (!refresh.Wait(0)) return false;
             try
             {
+                if (verify)
+                {
+                    lock (stateLock)
+                    {
+                        if (!NeedsVerification || control != controlRevision) return false;
+                        lastVerificationAttempt = reportedLevel;
+                    }
+                }
                 bool received = false;
                 foreach (ushort id in new[] { ZclOnOffCluster.CLUSTER_ID, ZclLevelControlCluster.CLUSTER_ID })
                 {
@@ -179,11 +276,14 @@ namespace MIG.Interfaces.HomeAutomation
                     if (cluster == null) continue;
                     bool power = id == ZclOnOffCluster.CLUSTER_ID;
                     int revision;
+                    double? levelAtRead;
                     lock (stateLock)
                     {
+                        if (control.HasValue && control != controlRevision) return false;
                         if (!power && on == false) continue;
                         if (!force && (power ? on.HasValue : reportedLevel.HasValue)) continue;
                         revision = power ? powerRevision : levelRevision;
+                        levelAtRead = reportedLevel;
                     }
                     object value;
                     int? remaining = null;
@@ -203,17 +303,27 @@ namespace MIG.Interfaces.HomeAutomation
                     else value = await cluster.ReadAttributeValue(0).ConfigureAwait(false);
                     lock (stateLock)
                     {
-                        if (revision == (power ? powerRevision : levelRevision))
+                        if (control.HasValue && control != controlRevision) return false;
+                        if (revision == (power ? powerRevision : levelRevision) ||
+                            (verify && !power && reportedLevel == levelAtRead))
                         {
-                            if (!power && transitionSample != null && value is byte level && level < byte.MaxValue &&
-                                !transitionSample(level / 254d, remaining) && expectedLevel.HasValue)
-                                continue;
-                            received |= ObserveLevel(id, value, publish);
+                            bool settled = false;
+                            if (!power && transitionSample != null && value is byte level && level < byte.MaxValue)
+                            {
+                                settled = transitionSample(level / 254d, remaining);
+                                if (!settled && expectedLevel.HasValue) continue;
+                            }
+                            received |= ObserveLevel(id, value, publish, fromRead: true);
+                            if (settled && control.HasValue)
+                            {
+                                powerLevel = reportedLevel;
+                                EndControl(control.Value);
+                            }
                         }
                     }
                 }
                 bool missingColor;
-                lock (stateLock) missingColor = !mode.HasValue || (mode == 2 ? !mireds.HasValue : !activeHue.HasValue);
+                lock (stateLock) missingColor = !ChangingPower && (!mode.HasValue || (mode == 2 ? !mireds.HasValue : !activeHue.HasValue));
                 var color = endpoint.GetInputCluster(Color.CLUSTER_ID);
                 if (fetchMissingColor && missingColor && color != null)
                     await Read(color, false, publish).ConfigureAwait(false);
@@ -224,7 +334,18 @@ namespace MIG.Interfaces.HomeAutomation
                 MigService.Log.Debug($"Could not read ZigBee light state from {endpoint.GetEndpointAddress()}: {e.Message}");
                 return false;
             }
-            finally { refresh.Release(); }
+            finally
+            {
+                refresh.Release();
+                if (verify)
+                {
+                    lock (stateLock)
+                    {
+                        verifyingLevel = false;
+                        if (NeedsVerification) _ = RefreshLevel(publish, fetchMissingColor: fetchMissingColor);
+                    }
+                }
+            }
         }
 
         internal static int Kelvin(ushort mireds) => (int)Math.Round(1000000d / mireds);
@@ -277,19 +398,24 @@ namespace MIG.Interfaces.HomeAutomation
         }
 
         internal async Task<bool> Read(ZclCluster cluster, bool profile, Action<string, object> publish,
-            ushort? expectedMireds = null)
+            ushort? expectedMireds = null, int? control = null)
         {
             var ids = new List<ushort> { Color.ATTR_COLORMODE, Color.ATTR_CURRENTHUE, Color.ATTR_CURRENTSATURATION,
                 Color.ATTR_CURRENTX, Color.ATTR_CURRENTY, Color.ATTR_COLORTEMPERATURE, Color.ATTR_ENHANCEDCURRENTHUE };
             if (profile) ids.InsertRange(0, new[] { Color.ATTR_COLORCAPABILITIES, Color.ATTR_COLORTEMPERATUREMIN, Color.ATTR_COLORTEMPERATUREMAX });
             int revision;
-            lock (stateLock) revision = colorRevision;
+            lock (stateLock)
+            {
+                if (control.HasValue && control != controlRevision) return false;
+                revision = colorRevision;
+            }
             var result = await cluster.ReadAttributes(ids).ConfigureAwait(false);
             if (!(result?.Response is ReadAttributesResponse response) || response.Records == null) return false;
             var values = response.Records.Where(r => r.Status == ZclStatus.SUCCESS)
                 .Select(r => (Id: r.AttributeIdentifier, Value: r.AttributeValue)).ToList();
             lock (stateLock)
             {
+                if (control.HasValue && control != controlRevision) return false;
                 bool current = revision == colorRevision ? Apply(values, publish) : mode.HasValue;
                 if (!expectedMireds.HasValue) return current;
                 // Confirm a missing command reply only with both fresh attributes, and
@@ -365,7 +491,7 @@ namespace MIG.Interfaces.HomeAutomation
                 else return false;
                 activeHue = hValue;
                 activeSaturation = sValue;
-                PublishState(publish);
+                PublishColor(publish);
                 return true;
             }
         }

@@ -383,11 +383,20 @@ namespace MIG.Interfaces.HomeAutomation
                     break;
 
                 case Commands.Basic_Set:
+                case Commands.SwitchBinary_Set:
+                case Commands.SwitchMultilevel_Set:
                     {
-                        raiseEvent = true;
-                        var level = int.Parse(request.GetOption(0));
-                        eventValue = level.ToString(CultureInfo.InvariantCulture);
-                        Basic.Set(node, (byte)level);
+                        var raw = byte.Parse(request.GetOption(0), CultureInfo.InvariantCulture);
+                        if (command == Commands.Basic_Set) Basic.Set(node, raw);
+                        else if (command == Commands.SwitchBinary_Set) SwitchBinary.Set(node, raw);
+                        else SwitchMultilevel.Set(node, raw);
+                        // These low-level APIs expose the wire value in their existing event.
+                        OnInterfacePropertyChanged(this.GetDomain(), nodeId, "ZWave Node", ModuleEvents.Status_Level,
+                            raw.ToString(CultureInfo.InvariantCulture));
+                        if (command == Commands.SwitchBinary_Set || raw == 0 || raw == 0xff)
+                            ColorState(node, 0).SetPower(raw == 0 ? 0 : RestoredLevel(node));
+                        else if (raw <= 99)
+                            SetColorBrightness(node, GetNormalizedValue(raw), raw);
                     }
                     break;
 
@@ -396,27 +405,9 @@ namespace MIG.Interfaces.HomeAutomation
                     returnValue = GetResponseValue(nodeNumber, EventPath_Basic);
                     break;
 
-                case Commands.SwitchBinary_Set:
-                    {
-                        raiseEvent = true;
-                        var level = int.Parse(request.GetOption(0));
-                        eventValue = level.ToString(CultureInfo.InvariantCulture);
-                        SwitchBinary.Set(node, (byte)level);
-                    }
-                    break;
-
                 case Commands.SwitchBinary_Get:
                     SwitchBinary.Get(node);
                     returnValue = GetResponseValue(nodeNumber, EventPath_SwitchBinary);
-                    break;
-
-                case Commands.SwitchMultilevel_Set:
-                    {
-                        raiseEvent = true;
-                        var level = int.Parse(request.GetOption(0));
-                        eventValue = level.ToString(CultureInfo.InvariantCulture);
-                        SwitchMultilevel.Set(node, (byte)level);
-                    }
                     break;
 
                 case Commands.Powerlevel_Get:
@@ -620,71 +611,39 @@ namespace MIG.Interfaces.HomeAutomation
                     break;
 
                 case Commands.Control_On:
-                    raiseEvent = true;
-                    double lastLevel = GetNormalizedValue(GetNodeLastLevel(node));
-                    eventValue = lastLevel > 0 ? lastLevel.ToString(CultureInfo.InvariantCulture) : "1";
-                    if (node.SupportCommandClass(CommandClass.SwitchMultilevel))
-                        SwitchMultilevel.Set(node, 0xFF);
-                    else if (node.SupportCommandClass(CommandClass.SwitchBinary))
-                        SwitchBinary.Set(node, 0xFF);
-                    else
-                        Basic.Set(node, 0xFF);
-                    SetNodeLevel(node, 0xFF);
-                    break;
-
                 case Commands.Control_Off:
-                    raiseEvent = true;
-                    eventValue = "0";
-                    if (node.SupportCommandClass(CommandClass.SwitchMultilevel))
-                        SwitchMultilevel.Set(node, 0x00);
-                    else if (node.SupportCommandClass(CommandClass.SwitchBinary))
-                        SwitchBinary.Set(node, 0x00);
-                    else
-                        Basic.Set(node, 0x00);
-                    SetNodeLevel(node, 0x00);
+                case Commands.Control_Toggle:
+                    {
+                        raiseEvent = true;
+                        bool turnOn = command == Commands.Control_On ||
+                            (command == Commands.Control_Toggle && GetNodeLevel(node) == 0);
+                        byte raw = turnOn ? (byte)0xff : (byte)0;
+                        double effectiveLevel = turnOn ? RestoredLevel(node) : 0;
+                        eventValue = effectiveLevel.ToString(CultureInfo.InvariantCulture);
+                        ColorState(node, 0).SetPower(effectiveLevel);
+                        SetNodeLevel(node, raw);
+                        if (node.SupportCommandClass(CommandClass.SwitchMultilevel))
+                            SwitchMultilevel.Set(node, raw);
+                        else if (node.SupportCommandClass(CommandClass.SwitchBinary))
+                            SwitchBinary.Set(node, raw);
+                        else
+                            Basic.Set(node, raw);
+                    }
                     break;
 
                 case Commands.Control_Level:
                     {
-                        raiseEvent = true;
-                        var level = int.Parse(request.GetOption(0));
-                        eventValue = Math.Round(level / 100D, 2).ToString(CultureInfo.InvariantCulture);
-                        // the max value should be obtained from node parameters specifications,
-                        // here we assume that the commonly used interval is [0-99] for most multilevel switches
-                        if (level >= 100)
-                            level = 99;
+                        var percent = Math.Max(0, Math.Min(100, int.Parse(request.GetOption(0))));
+                        var level = (byte)Math.Min(99, percent);
                         if (node.SupportCommandClass(CommandClass.SwitchMultilevel))
-                            SwitchMultilevel.Set(node, (byte)level);
+                            SwitchMultilevel.Set(node, level);
                         else
-                            Basic.Set(node, (byte)level);
-                        SetNodeLevel(node, (byte)level);
-                    }
-                    break;
-
-                case Commands.Control_Toggle:
-                    raiseEvent = true;
-                    if (GetNodeLevel(node) == 0)
-                    {
-                        double lastOnLevel = GetNormalizedValue(GetNodeLastLevel(node));
-                        eventValue = lastOnLevel > 0 ? lastOnLevel.ToString(CultureInfo.InvariantCulture) : "1";
-                        if (node.SupportCommandClass(CommandClass.SwitchMultilevel))
-                            SwitchMultilevel.Set(node, 0xFF);
-                        else if (node.SupportCommandClass(CommandClass.SwitchBinary))
-                            SwitchBinary.Set(node, 0xFF);
-                        else
-                            Basic.Set(node, 0xFF);
-                        SetNodeLevel(node, 0xFF);
-                    }
-                    else
-                    {
-                        eventValue = "0";
-                        if (node.SupportCommandClass(CommandClass.SwitchMultilevel))
-                            SwitchMultilevel.Set(node, 0x00);
-                        else if (node.SupportCommandClass(CommandClass.SwitchBinary))
-                            SwitchBinary.Set(node, 0x00);
-                        else
-                            Basic.Set(node, 0x00);
-                        SetNodeLevel(node, 0x00);
+                            Basic.Set(node, level);
+                        SetNodeLevel(node, level);
+                        double brightness = percent / 100d;
+                        OnInterfacePropertyChanged(this.GetDomain(), nodeId, "ZWave Node", ModuleEvents.Status_Level,
+                            brightness.ToString(CultureInfo.InvariantCulture));
+                        SetColorBrightness(node, brightness, level);
                     }
                     break;
 
@@ -786,9 +745,6 @@ namespace MIG.Interfaces.HomeAutomation
             {
                 //ZWaveNode node = _controller.GetDevice ((byte)int.Parse (nodeid));
                 OnInterfacePropertyChanged(this.GetDomain(), nodeId, "ZWave Node", eventParameter, eventValue);
-                if (node != null && eventParameter == ModuleEvents.Status_Level &&
-                    double.TryParse(eventValue, NumberStyles.Float, CultureInfo.InvariantCulture, out double brightness))
-                    ObserveColorLevel(node, 0, brightness);
             }
             //
             return returnValue;
@@ -1160,15 +1116,15 @@ namespace MIG.Interfaces.HomeAutomation
                         break;
                     case EventParameter.Basic:
                         eventPath = EventPath_Basic;
-                        PublishLevelReport(eventData.Node, eventData.Instance, (double)eventValue);
+                        PublishLevelReport(eventData);
                         break;
                     case EventParameter.SwitchBinary:
                         eventPath = EventPath_SwitchBinary;
-                        PublishLevelReport(eventData.Node, eventData.Instance, (double)eventValue);
+                        PublishLevelReport(eventData);
                         break;
                     case EventParameter.SwitchMultilevel:
                         eventPath = EventPath_SwitchMultilevel;
-                        PublishLevelReport(eventData.Node, eventData.Instance, (double)eventValue);
+                        PublishLevelReport(eventData);
                         break;
                     case EventParameter.ThermostatMode:
                         eventPath = "Thermostat.Mode";
@@ -1336,17 +1292,25 @@ namespace MIG.Interfaces.HomeAutomation
                 ColorSwitch.Get(node, channel, (byte)endpoint);
         }
 
-        private void PublishLevelReport(ZWaveNode node, int endpoint, double raw)
+        private void PublishLevelReport(NodeEvent report)
         {
+            var node = report.Node;
+            int endpoint = report.Instance;
+            double raw = (double)report.Value;
             double level = GetNormalizedValue(raw);
-            if (endpoint == 0) SetNodeLevel(node, Convert.ToByte(raw));
-            OnInterfacePropertyChanged(this.GetDomain(), node.Id.ToString(), "ZWave Node",
-                GetIndexedParameterPath(ModuleEvents.Status_Level, endpoint), level.ToString(CultureInfo.InvariantCulture));
-            ObserveColorLevel(node, endpoint, level);
+            bool powerOnly = report.Parameter == EventParameter.SwitchBinary || raw == 0xff;
+            byte? target = (report as SwitchReportEvent)?.TargetValue;
+            ColorState(node, endpoint).ObserveLevel(level, powerOnly,
+                target.HasValue ? GetNormalizedValue(target.Value) : (double?)null, remember =>
+                {
+                    if (endpoint == 0) SetNodeLevel(node, Convert.ToByte(raw), remember);
+                    OnInterfacePropertyChanged(this.GetDomain(), node.Id.ToString(), "ZWave Node",
+                        GetIndexedParameterPath(ModuleEvents.Status_Level, endpoint), level.ToString(CultureInfo.InvariantCulture));
+                }, value => PublishColor(node, endpoint, value));
         }
 
-        private void ObserveColorLevel(ZWaveNode node, int endpoint, double level) =>
-            ColorState(node, endpoint).ObserveLevel(level, value => PublishColor(node, endpoint, value));
+        private void SetColorBrightness(ZWaveNode node, double brightness, byte raw) =>
+            ColorState(node, 0).SetBrightness(brightness, GetNormalizedValue(raw), value => PublishColor(node, 0, value));
 
         private void PublishColor(ZWaveNode node, int endpoint, string hsb) =>
             OnInterfacePropertyChanged(this.GetDomain(), node.Id.ToString(), "ZWave Node",
@@ -1367,7 +1331,7 @@ namespace MIG.Interfaces.HomeAutomation
                 return new ResponseStatus(Status.Error, "The node's color capabilities are being read. Try again shortly.");
             }
 
-            int revision = state.BeginControl();
+            int revision = state.BeginControl(brightness);
             int version = node.GetCommandClass(CommandClass.ColorSwitch)?.Version ?? 0;
             bool multilevel = Supports(node, CommandClass.SwitchMultilevel);
             bool binary = !multilevel && Supports(node, CommandClass.SwitchBinary);
@@ -1458,10 +1422,10 @@ namespace MIG.Interfaces.HomeAutomation
             return basePath;
         }
 
-        private void SetNodeLevel(ZWaveNode node, int level)
+        private void SetNodeLevel(ZWaveNode node, int level, bool remember = true)
         {
             node.UpdateData("Level", level);
-            if (level > 0)
+            if (remember && level > 0 && level <= 99)
                 node.UpdateData("LastLevel", level);
         }
 
@@ -1470,9 +1434,10 @@ namespace MIG.Interfaces.HomeAutomation
             return (int)node.GetData("Level", 0).Value;
         }
 
-        private int GetNodeLastLevel(ZWaveNode node)
+        private double RestoredLevel(ZWaveNode node)
         {
-            return (int)node.GetData("LastLevel", 0).Value;
+            int lastLevel = (int)node.GetData("LastLevel", 0).Value;
+            return lastLevel > 0 ? GetNormalizedValue(lastLevel) : 1;
         }
 
         private double GetNormalizedValue(double val)

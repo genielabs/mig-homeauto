@@ -954,28 +954,28 @@ namespace MIG.Interfaces.HomeAutomation
         }
 
         private ZigBeeColor ColorFor(ZigBeeEndpoint ep, ZclCluster cluster) =>
-            colors.GetValue(cluster, c => new ZigBeeColor(ep));
+            colors.GetValue(cluster, c => new ZigBeeColor(ep,
+                () => networkManager?.GetNode(ep.Node.IeeeAddress)?.GetEndpoint(ep.EndpointId) == ep));
 
         private async Task<ResponseStatus> ControlColorLight(ZigBeeNode node, ZigBeeEndpoint ep, ZclCluster cluster,
             ZigBeeNodeData data, Commands command, MigInterfaceCommand request)
         {
             var state = ColorFor(ep, cluster);
-            int revision = state.BeginControl(out int powerVersion, out int levelVersion);
             double? expectedLevel = null;
             var address = ep.GetEndpointAddress();
             ushort transition = 0;
-            CommandResult result;
+            Func<Task<CommandResult>> send;
             switch (command)
             {
-                case Commands.Control_On: result = await networkManager.Send(address, new OnCommand()).ConfigureAwait(false); break;
-                case Commands.Control_Off: result = await networkManager.Send(address, new OffCommand()).ConfigureAwait(false); break;
-                case Commands.Control_Toggle: result = await networkManager.Send(address, new ToggleCommand()).ConfigureAwait(false); break;
+                case Commands.Control_On: send = () => networkManager.Send(address, new OnCommand()); break;
+                case Commands.Control_Off: send = () => networkManager.Send(address, new OffCommand()); break;
+                case Commands.Control_Toggle: send = () => networkManager.Send(address, new ToggleCommand()); break;
                 case Commands.Control_Level:
                     if (!int.TryParse(request.GetOption(0), out int percent) || percent < 0 || percent > 100)
                         return new ResponseStatus(Status.Error, "Expected a level between 0 and 100.");
                     transition = data.Transition;
                     expectedLevel = percent / 100d;
-                    result = await SetLevel(address, percent / 100d, transition).ConfigureAwait(false);
+                    send = () => SetLevel(address, percent / 100d, transition);
                     break;
                 case Commands.Control_ColorHsb:
                     var parts = request.GetOption(0).Split(',');
@@ -985,18 +985,26 @@ namespace MIG.Interfaces.HomeAutomation
                         return new ResponseStatus(Status.Error, "HSB channels must be between 0 and 1.");
                     transition = channels.Length == 4 ? checked((ushort)(channels[3] * 10)) : (ushort)4;
                     data.Transition = transition;
-                    if (ep.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) != null && !state.MatchesLevel(channels[2]))
+                    expectedLevel = channels[2];
+                    send = async () =>
                     {
-                        var levelReply = await SetLevel(address, channels[2], transition).ConfigureAwait(false);
-                        if (levelReply?.Response is DefaultResponse levelError && levelError.StatusCode != ZclStatus.SUCCESS)
-                            return new ResponseStatus(Status.Error, levelError.StatusCode.ToString());
-                    }
-                    result = await SetColorHsb(address, channels[0] * 360, channels[1], transition).ConfigureAwait(false);
+                        if (ep.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) != null && !state.MatchesLevel(channels[2]))
+                        {
+                            var levelReply = await SetLevel(address, channels[2], transition).ConfigureAwait(false);
+                            if (levelReply?.Response is DefaultResponse levelError && levelError.StatusCode != ZclStatus.SUCCESS)
+                                return levelReply;
+                        }
+                        return await SetColorHsb(address, channels[0] * 360, channels[1], transition).ConfigureAwait(false);
+                    };
                     break;
                 default: return new ResponseStatus(Status.Error, "Unsupported light command.");
             }
             void Publish(string key, object value) => PublishColor(node, ep, key, value);
-            if (result != null && !result.IsError() && command != Commands.Control_ColorHsb)
+            int revision = state.BeginControl(command, out int powerVersion, out int levelVersion, expectedLevel);
+            CommandResult result;
+            try { result = await send().ConfigureAwait(false); }
+            catch { state.EndControl(revision); throw; }
+            if (result != null && !result.IsError())
                 state.PublishExpected(revision, powerVersion, levelVersion, command, expectedLevel,
                     ep.EndpointId == PrimaryColorEndpoint(node)?.EndpointId ? data : null, Publish);
             // Keep long fades off the caller's thread. Reports during the transition still update HG.
@@ -1011,16 +1019,18 @@ namespace MIG.Interfaces.HomeAutomation
                     if ((command == Commands.Control_On || command == Commands.Control_Off || command == Commands.Control_Toggle)
                         && ep.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) != null)
                     {
-                        await state.ConfirmPowerChange(revision, () => networkManager?.GetNode(node.IeeeAddress) == node, Publish)
+                        await state.ConfirmPowerChange(revision, Publish)
                             .ConfigureAwait(false);
                         return;
                     }
                     if (transition > 0) await Task.Delay(transition * 100).ConfigureAwait(false);
                     if (networkManager?.GetNode(node.IeeeAddress) != node) return;
-                    await state.RefreshLevel(Publish, true, command != Commands.Control_ColorHsb).ConfigureAwait(false);
-                    if (command == Commands.Control_ColorHsb) await state.Read(cluster, false, Publish).ConfigureAwait(false);
+                    await state.RefreshLevel(Publish, true, command == Commands.Control_Level, control: revision).ConfigureAwait(false);
+                    if (command == Commands.Control_ColorHsb)
+                        await state.Read(cluster, false, Publish, control: revision).ConfigureAwait(false);
                 }
                 catch (Exception e) { MigService.Log.Debug($"Could not refresh ZigBee light {address}: {e.Message}"); }
+                finally { state.EndControl(revision); }
             }
         }
 
