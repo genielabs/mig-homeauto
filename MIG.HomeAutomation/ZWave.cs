@@ -1331,36 +1331,24 @@ namespace MIG.Interfaces.HomeAutomation
                 return new ResponseStatus(Status.Error, "The node's color capabilities are being read. Try again shortly.");
             }
 
-            int revision = state.BeginControl(brightness);
             int version = node.GetCommandClass(CommandClass.ColorSwitch)?.Version ?? 0;
             bool multilevel = Supports(node, CommandClass.SwitchMultilevel);
             bool binary = !multilevel && Supports(node, CommandClass.SwitchBinary);
             int level = binary ? (brightness > 0 ? 0xff : 0)
                 : Math.Min(99, (int)Math.Round(brightness * 100, MidpointRounding.AwayFromZero));
-            bool changeLevel = state.Level != GetNormalizedValue(level);
-
-            ColorSwitch.Set(node, channels, version >= 2 ? duration : (byte?)null);
-            if (changeLevel)
+            double effectiveLevel = GetNormalizedValue(level);
+            state.SetColor(channels, hue, saturation, brightness, effectiveLevel, changeLevel =>
             {
+                ColorSwitch.Set(node, channels, version >= 2 ? duration : (byte?)null);
+                if (!changeLevel) return;
                 if (multilevel) SwitchMultilevel.Set(node, level);
                 else if (binary) SwitchBinary.Set(node, level);
                 else Basic.Set(node, (byte)level);
-            }
-            int delay = version < 2 ? 1 : duration <= 0x7f ? duration : (duration - 0x7f) * 60;
-            _ = ReadColorAfterTransition();
+                SetNodeLevel(node, level);
+                OnInterfacePropertyChanged(this.GetDomain(), node.Id.ToString(), "ZWave Node",
+                    ModuleEvents.Status_Level, effectiveLevel.ToString(CultureInfo.InvariantCulture));
+            }, value => PublishColor(node, 0, value));
             return new ResponseStatus(Status.Ok);
-
-            async Task ReadColorAfterTransition()
-            {
-                try
-                {
-                    if (delay != 0) await Task.Delay(TimeSpan.FromSeconds(delay)).ConfigureAwait(false);
-                    if (!state.IsCurrent(revision) || controller.GetNode(node.Id) != node) return;
-                    if (changeLevel) ReadLightLevel(node);
-                    foreach (var channel in ZWaveColor.RgbComponents) ColorSwitch.Get(node, channel);
-                }
-                catch (Exception e) { MigService.Log.Debug($"Could not refresh Z-Wave light {node.Id}: {e.Message}"); }
-            }
         }
 
         private static void ReadLightLevel(ZWaveNode node)

@@ -316,7 +316,12 @@ namespace MIG.Interfaces.HomeAutomation
             {
                 var thermostat = PrimaryThermostatEndpoint(node);
                 if (thermostat != null)
-                    return ThermostatFor(node, thermostat).Control(command, request).GetAwaiter().GetResult();
+                {
+                    var device = ThermostatFor(node, thermostat);
+                    if (command == Commands.Thermostat_ModeSet || command == Commands.Thermostat_SetPointSet)
+                        return device.Set(command, request);
+                    return device.Read(command, request).GetAwaiter().GetResult();
+                }
                 if (command != Commands.Basic_Get) return new ResponseStatus(Status.Error, "No thermostat cluster on device.");
             }
             if (command == Commands.Control_ColorTemperature || command == Commands.Color_Get || command == Commands.Color_Reporting)
@@ -329,7 +334,11 @@ namespace MIG.Interfaces.HomeAutomation
                 byte endpointId = 0;
                 if (!string.IsNullOrEmpty(ep) && (!byte.TryParse(ep, out endpointId) || endpointId < 1 || endpointId > 240))
                     return new ResponseStatus(Status.Error, "Invalid endpoint.");
-                try { return ColorCommand(node, command, kelvin, endpointId).GetAwaiter().GetResult(); }
+                try
+                {
+                    if (set) return SetTemperature(node, kelvin, endpointId);
+                    return ColorCommand(node, command, endpointId).GetAwaiter().GetResult();
+                }
                 catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
             }
             if (command == Commands.Basic_Get)
@@ -366,40 +375,38 @@ namespace MIG.Interfaces.HomeAutomation
             var cluster = LightStateCluster(node, endpoint);
             if (requiredCluster >= 0 && cluster != null)
             {
-                try { return ControlColorLight(node, endpoint, cluster, nodeData, command, request).GetAwaiter().GetResult(); }
+                try { return ControlColorLight(node, endpoint, cluster, nodeData, command, request); }
                 catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
             }
 
             switch (command)
             {
                 case Commands.Control_On:
-                    networkManager
-                        .Send(endpointAddress, new OnCommand());
+                    _ = ObserveSend(networkManager.Send(endpointAddress, new OnCommand()), endpointAddress);
                     nodeData.SetOnOff(true);
                     eventValue = nodeData.Level.ToString(CultureInfo.InvariantCulture);
                     raiseEvent = true;
                     break;
 
                 case Commands.Control_Off:
-                    networkManager
-                        .Send(endpointAddress, new OffCommand());
+                    _ = ObserveSend(networkManager.Send(endpointAddress, new OffCommand()), endpointAddress);
                     nodeData.SetOnOff(false);
                     eventValue = nodeData.Level.ToString(CultureInfo.InvariantCulture);
                     raiseEvent = true;
                     break;
 
                 case Commands.Control_Toggle:
+                    _ = ObserveSend(networkManager.Send(endpointAddress, new ToggleCommand()), endpointAddress);
                     nodeData.SetOnOff(nodeData.Level <= 0);
-                    networkManager
-                        .Send(endpointAddress, new ToggleCommand());
                     eventValue = nodeData.Level.ToString(CultureInfo.InvariantCulture);
                     raiseEvent = true;
                     break;
 
                 case Commands.Control_Level:
-                    var level = int.Parse(request.GetOption(0));
+                    if (!int.TryParse(request.GetOption(0), out int level) || level < 0 || level > 100)
+                        return new ResponseStatus(Status.Error, "Expected a level between 0 and 100.");
+                    _ = ObserveSend(SetLevel(endpointAddress, level / 100d, nodeData.Transition), endpointAddress);
                     nodeData.SetLevelWithOnOff(level / 100D);
-                    SetLevel(endpointAddress, level / 100d, nodeData.Transition);
                     eventValue = nodeData.Level.ToString(CultureInfo.InvariantCulture);
                     raiseEvent = true;
                     break;
@@ -619,7 +626,7 @@ namespace MIG.Interfaces.HomeAutomation
                         else if (cluster == ZclColorControlCluster.CLUSTER_ID && ep.EndpointId <= 240)
                         {
                             string outcome;
-                            try { outcome = (await ColorCommand(node, Commands.Color_Reporting, 0, ep.EndpointId).ConfigureAwait(false)).Message; }
+                            try { outcome = (await ColorCommand(node, Commands.Color_Reporting, ep.EndpointId).ConfigureAwait(false)).Message; }
                             catch (Exception e) { outcome = e.Message; }
                             if (manager == networkManager)
                                 RouteEvent(node, "ZigBee reporting", $"ZigBeeNode.Reporting.{ep.EndpointId}.0300.Configuration", outcome);
@@ -954,28 +961,41 @@ namespace MIG.Interfaces.HomeAutomation
         }
 
         private ZigBeeColor ColorFor(ZigBeeEndpoint ep, ZclCluster cluster) =>
-            colors.GetValue(cluster, c => new ZigBeeColor(ep,
-                () => networkManager?.GetNode(ep.Node.IeeeAddress)?.GetEndpoint(ep.EndpointId) == ep));
+            colors.GetValue(cluster, c => new ZigBeeColor(ep));
 
-        private async Task<ResponseStatus> ControlColorLight(ZigBeeNode node, ZigBeeEndpoint ep, ZclCluster cluster,
+        private static async Task ObserveSend(Task<CommandResult> pending, ZigBeeEndpointAddress address)
+        {
+            try
+            {
+                var result = await pending.ConfigureAwait(false);
+                if (result?.Response is DefaultResponse reply && reply.StatusCode != ZclStatus.SUCCESS)
+                    MigService.Log.Debug($"ZigBee light {address} rejected command: {reply.StatusCode}");
+                else if (result == null || result.IsError())
+                    MigService.Log.Debug($"ZigBee light {address}: command delivery failed.");
+            }
+            catch (Exception e) { MigService.Log.Debug($"ZigBee light {address}: {e.Message}"); }
+        }
+
+        private ResponseStatus ControlColorLight(ZigBeeNode node, ZigBeeEndpoint ep, ZclCluster cluster,
             ZigBeeNodeData data, Commands command, MigInterfaceCommand request)
         {
             var state = ColorFor(ep, cluster);
             double? expectedLevel = null;
             var address = ep.GetEndpointAddress();
             ushort transition = 0;
-            Func<Task<CommandResult>> send;
+            double? hue = null, saturation = null;
+            Action<bool> send;
             switch (command)
             {
-                case Commands.Control_On: send = () => networkManager.Send(address, new OnCommand()); break;
-                case Commands.Control_Off: send = () => networkManager.Send(address, new OffCommand()); break;
-                case Commands.Control_Toggle: send = () => networkManager.Send(address, new ToggleCommand()); break;
+                case Commands.Control_On: send = _changeLevel => _ = ObserveSend(networkManager.Send(address, new OnCommand()), address); break;
+                case Commands.Control_Off: send = _changeLevel => _ = ObserveSend(networkManager.Send(address, new OffCommand()), address); break;
+                case Commands.Control_Toggle: send = _changeLevel => _ = ObserveSend(networkManager.Send(address, new ToggleCommand()), address); break;
                 case Commands.Control_Level:
                     if (!int.TryParse(request.GetOption(0), out int percent) || percent < 0 || percent > 100)
                         return new ResponseStatus(Status.Error, "Expected a level between 0 and 100.");
                     transition = data.Transition;
                     expectedLevel = percent / 100d;
-                    send = () => SetLevel(address, percent / 100d, transition);
+                    send = _changeLevel => _ = ObserveSend(SetLevel(address, percent / 100d, transition), address);
                     break;
                 case Commands.Control_ColorHsb:
                     var parts = request.GetOption(0).Split(',');
@@ -983,58 +1003,51 @@ namespace MIG.Interfaces.HomeAutomation
                     var channels = parts.Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
                     if (channels.Take(3).Any(v => !(v >= 0 && v <= 1)))
                         return new ResponseStatus(Status.Error, "HSB channels must be between 0 and 1.");
-                    transition = channels.Length == 4 ? checked((ushort)(channels[3] * 10)) : (ushort)4;
+                    if (channels.Length == 4 && !(channels[3] >= 0 && channels[3] <= ushort.MaxValue / 10d))
+                        return new ResponseStatus(Status.Error, "Invalid color transition.");
+                    transition = channels.Length == 4 ? (ushort)(channels[3] * 10) : (ushort)4;
                     data.Transition = transition;
                     expectedLevel = channels[2];
-                    send = async () =>
+                    hue = channels[0];
+                    saturation = channels[1];
+                    send = changeLevel =>
                     {
-                        if (ep.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) != null && !state.MatchesLevel(channels[2]))
-                        {
-                            var levelReply = await SetLevel(address, channels[2], transition).ConfigureAwait(false);
-                            if (levelReply?.Response is DefaultResponse levelError && levelError.StatusCode != ZclStatus.SUCCESS)
-                                return levelReply;
-                        }
-                        return await SetColorHsb(address, channels[0] * 360, channels[1], transition).ConfigureAwait(false);
+                        if (changeLevel) _ = ObserveSend(SetLevel(address, channels[2], transition), address);
+                        _ = ObserveSend(SetColorHsb(address, channels[0] * 360, channels[1], transition), address);
                     };
                     break;
                 default: return new ResponseStatus(Status.Error, "Unsupported light command.");
             }
             void Publish(string key, object value) => PublishColor(node, ep, key, value);
-            int revision = state.BeginControl(command, out int powerVersion, out int levelVersion, expectedLevel);
-            CommandResult result;
-            try { result = await send().ConfigureAwait(false); }
-            catch { state.EndControl(revision); throw; }
-            if (result != null && !result.IsError())
-                state.PublishExpected(revision, powerVersion, levelVersion, command, expectedLevel,
-                    ep.EndpointId == PrimaryColorEndpoint(node)?.EndpointId ? data : null, Publish);
-            // Keep long fades off the caller's thread. Reports during the transition still update HG.
-            _ = ReadAfterTransition();
-            return result?.Response is DefaultResponse reply && reply.StatusCode != ZclStatus.SUCCESS
-                ? new ResponseStatus(Status.Error, reply.StatusCode.ToString()) : new ResponseStatus(Status.Ok);
-
-            async Task ReadAfterTransition()
-            {
-                try
-                {
-                    if ((command == Commands.Control_On || command == Commands.Control_Off || command == Commands.Control_Toggle)
-                        && ep.GetInputCluster(ZclLevelControlCluster.CLUSTER_ID) != null)
-                    {
-                        await state.ConfirmPowerChange(revision, Publish)
-                            .ConfigureAwait(false);
-                        return;
-                    }
-                    if (transition > 0) await Task.Delay(transition * 100).ConfigureAwait(false);
-                    if (networkManager?.GetNode(node.IeeeAddress) != node) return;
-                    await state.RefreshLevel(Publish, true, command == Commands.Control_Level, control: revision).ConfigureAwait(false);
-                    if (command == Commands.Control_ColorHsb)
-                        await state.Read(cluster, false, Publish, control: revision).ConfigureAwait(false);
-                }
-                catch (Exception e) { MigService.Log.Debug($"Could not refresh ZigBee light {address}: {e.Message}"); }
-                finally { state.EndControl(revision); }
-            }
+            state.Control(command, ep.EndpointId == PrimaryColorEndpoint(node)?.EndpointId ? data : null,
+                expectedLevel, hue, saturation, send, Publish);
+            return new ResponseStatus(Status.Ok);
         }
 
-        private async Task<ResponseStatus> ColorCommand(ZigBeeNode node, Commands command, int kelvin, byte endpointId)
+        private ResponseStatus SetTemperature(ZigBeeNode node, int kelvin, byte endpointId)
+        {
+            foreach (var ep in node.GetEndpoints().Where(e => e.EndpointId <= 240 && (endpointId == 0 || e.EndpointId == endpointId))
+                         .OrderBy(e => e.EndpointId))
+            {
+                var cluster = ep.GetInputCluster(ZclColorControlCluster.CLUSTER_ID);
+                if (cluster == null) continue;
+                var color = ColorFor(ep, cluster);
+                ZigBeeDeviceRecognition.Classify(ep, color.Capabilities, out var support);
+                if (support != "ColorTemperature" && support != "ColorAndTemperature") continue;
+                if (!color.TryConvertKelvin(kelvin, out ushort mireds))
+                    return new ResponseStatus(Status.Error, "Color temperature outside the endpoint range.");
+                var address = ep.GetEndpointAddress();
+                _ = ObserveSend(networkManager.Send(address, new MoveToColorTemperatureCommand {
+                    ColorTemperature = mireds, TransitionTime = 4
+                }), address);
+                color.Apply(new (ushort, object)[] { (ZclColorControlCluster.ATTR_COLORTEMPERATURE, mireds) },
+                    (key, value) => PublishColor(node, ep, key, value));
+                return new ResponseStatus(Status.Ok);
+            }
+            return new ResponseStatus(Status.Error, "No compatible color endpoint.");
+        }
+
+        private async Task<ResponseStatus> ColorCommand(ZigBeeNode node, Commands command, byte endpointId)
         {
             var manager = networkManager;
             foreach (var ep in node.GetEndpoints().Where(e => e.EndpointId <= 240 && (endpointId == 0 || e.EndpointId == endpointId))
@@ -1069,20 +1082,6 @@ namespace MIG.Interfaces.HomeAutomation
                     catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
                     finally { bindingLock.Release(); }
                 }
-                if (support != "ColorTemperature" && support != "ColorAndTemperature") continue;
-                if (!color.TryConvertKelvin(kelvin, out ushort mireds))
-                    return new ResponseStatus(Status.Error, "Color temperature outside the endpoint range.");
-                var result = await manager.Send(ep.GetEndpointAddress(), new MoveToColorTemperatureCommand {
-                    ColorTemperature = mireds, TransitionTime = 4
-                }).ConfigureAwait(false);
-                if (result?.Response is DefaultResponse reply && reply.StatusCode != ZclStatus.SUCCESS)
-                    return new ResponseStatus(Status.Error, $"Color temperature: {reply.StatusCode}");
-                // Read once after the transition, also for devices without unsolicited reporting.
-                await Task.Delay(400).ConfigureAwait(false);
-                await color.RefreshLevel(Publish, true).ConfigureAwait(false);
-                bool confirmed = await color.Read(cluster, false, Publish, mireds).ConfigureAwait(false);
-                return result?.IsSuccess() == true || confirmed ? new ResponseStatus(Status.Ok)
-                    : new ResponseStatus(Status.Error, "Color temperature unconfirmed.");
             }
             return new ResponseStatus(Status.Error, "No compatible color endpoint.");
         }
@@ -1125,7 +1124,7 @@ namespace MIG.Interfaces.HomeAutomation
                 }
                 var kind = ZigBeeDeviceRecognition.Classify(endpoint, color?.Capabilities, out string colorSupport);
                 if (kind == ModuleTypes.Thermostat)
-                    await ThermostatFor(node, endpoint).Control(Commands.Basic_Get).ConfigureAwait(false);
+                    await ThermostatFor(node, endpoint).Read(Commands.Basic_Get).ConfigureAwait(false);
                 if (colorSupport != null)
                     RouteEvent(node, "ZigBee Node", prefix + ".ColorSupport", colorSupport);
                 // A thermostat can also expose a relay. Prefer its thermostat widget,
@@ -1313,8 +1312,7 @@ namespace MIG.Interfaces.HomeAutomation
                     {
                         var state = ColorFor(ep, cluster);
                         void Publish(string key, object value) => PublishColor(sourceNode, ep, key, value);
-                        if (state.Apply(attributes.Reports.Select(r => (r.AttributeIdentifier, r.AttributeValue)), Publish))
-                            _ = state.RefreshLevel(Publish);
+                        state.Apply(attributes.Reports.Select(r => (r.AttributeIdentifier, r.AttributeValue)), Publish);
                     }
                     return;
                 }
@@ -1349,8 +1347,7 @@ namespace MIG.Interfaces.HomeAutomation
                         var state = ColorFor(lightEndpoint, stateCluster);
                         void Publish(string key, object value) => PublishColor(sourceNode, lightEndpoint, key, value);
                         foreach (var report in attributes.Reports.Where(r => r.AttributeIdentifier == 0))
-                            if (state.ObserveLevel(command.ClusterId, report.AttributeValue, Publish))
-                                _ = state.RefreshLevel(Publish, fetchMissingColor: true);
+                            state.ObserveLevel(command.ClusterId, report.AttributeValue, Publish);
                         return;
                     }
                 }

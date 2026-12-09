@@ -25,6 +25,7 @@ namespace MIG.Interfaces.HomeAutomation
         private readonly SemaphoreSlim requests = new SemaphoreSlim(1);
         private readonly Dictionary<ushort, int> revisions = new Dictionary<ushort, int>();
         private readonly Dictionary<string, bool> controls = new Dictionary<string, bool>();
+        private readonly Dictionary<ushort, object> confirmed = new Dictionary<ushort, object>();
         private bool hasRunningState;
         private bool hasRunningMode;
 
@@ -46,7 +47,7 @@ namespace MIG.Interfaces.HomeAutomation
             }
         }
 
-        private bool Apply(ushort id, object value)
+        private bool Apply(ushort id, object value, bool predicted = false)
         {
             string property;
             object result;
@@ -68,7 +69,7 @@ namespace MIG.Interfaces.HomeAutomation
                         case 4: result = "Heat"; break;
                         default: return false;
                     }
-                    if (mode != 3 && !controls.ContainsKey("Mode." + result))
+                    if (!predicted && mode != 3 && !controls.ContainsKey("Mode." + result))
                         ControlSupport("Mode." + result, true);
                     break;
                 case T.ATTR_THERMOSTATRUNNINGSTATE when value is ushort bits && bits != ushort.MaxValue:
@@ -89,6 +90,7 @@ namespace MIG.Interfaces.HomeAutomation
                     break;
                 default: return false;
             }
+            if (!predicted) confirmed[id] = value;
             revisions.TryGetValue(id, out var version);
             revisions[id] = version + 1;
             publish(property, result);
@@ -101,44 +103,88 @@ namespace MIG.Interfaces.HomeAutomation
                 foreach (var report in reports) Apply(report.AttributeIdentifier, report.AttributeValue);
         }
 
-        internal async Task<ResponseStatus> Control(ZigBee.Commands command, MigInterfaceCommand request = null)
+        internal ResponseStatus Set(ZigBee.Commands command, MigInterfaceCommand request)
+        {
+            ushort id;
+            object value;
+            string mode = null;
+            if (command == ZigBee.Commands.Thermostat_ModeSet)
+            {
+                id = T.ATTR_SYSTEMMODE;
+                mode = request.GetOption(0);
+                switch (mode)
+                {
+                    case "Off": value = (byte)0; break;
+                    case "Auto": value = (byte)1; break;
+                    case "Heat": value = (byte)4; break;
+                    default: return new ResponseStatus(Status.Error, "Expected Off, Heat or Auto.");
+                }
+            }
+            else
+            {
+                if (request.GetOption(0) != "Heating")
+                    return new ResponseStatus(Status.Error, "Expected Heating setpoint.");
+                if (!decimal.TryParse(request.GetOption(1), NumberStyles.Float, CultureInfo.InvariantCulture,
+                        out decimal celsius) || celsius < -273.15m || celsius > 327.67m)
+                    return new ResponseStatus(Status.Error, "Invalid heating setpoint in degrees Celsius.");
+                id = T.ATTR_OCCUPIEDHEATINGSETPOINT;
+                value = (short)Math.Round(celsius * 100m, MidpointRounding.AwayFromZero);
+            }
+            try
+            {
+                lock (revisions)
+                {
+                    var pending = cluster.GetAttribute(id).WriteValue(value);
+                    Apply(id, value, predicted: true);
+                    _ = ObserveWrite(pending, id, revisions[id], mode);
+                }
+                return new ResponseStatus(Status.Ok);
+            }
+            catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
+        }
+
+        private async Task ObserveWrite(Task<ZigBeeNet.CommandResult> pending, ushort id, int version, string mode)
+        {
+            try
+            {
+                var ack = await pending.ConfigureAwait(false);
+                if (!(ack?.Response is WriteAttributesResponse response) || response.Records == null || response.Records.Count == 0)
+                {
+                    MigService.Log.Debug($"ZigBee thermostat write 0x{id:X4} unacknowledged.");
+                    return;
+                }
+                var failure = response.Records.FirstOrDefault(r => r.Status != 0);
+                string writable = mode != null ? "ModeWritable" : "HeatingSetPointWritable";
+                lock (revisions)
+                {
+                    if (version != revisions[id]) return;
+                    if (failure == null)
+                    {
+                        ControlSupport(writable, true);
+                        if (mode != null) ControlSupport("Mode." + mode, true);
+                        return;
+                    }
+                    MigService.Log.Debug($"ZigBee thermostat rejected 0x{id:X4} (ZCL 0x{failure.Status:X2}).");
+                    if (confirmed.TryGetValue(id, out var previous)) Apply(id, previous);
+                    if (failure.Status == 0x88 || failure.Status == 0x86) ControlSupport(writable, false);
+                    else if (failure.Status == 0x87 && mode != null) ControlSupport("Mode." + mode, false);
+                }
+            }
+            catch (Exception e) { MigService.Log.Debug($"ZigBee thermostat write 0x{id:X4}: {e.Message}"); }
+        }
+
+        internal async Task<ResponseStatus> Read(ZigBee.Commands command, MigInterfaceCommand request = null)
         {
             ushort[] attributes;
-            object write = null;
             switch (command)
             {
-                case ZigBee.Commands.Basic_Get:
-                    attributes = SnapshotAttributes;
-                    break;
-                case ZigBee.Commands.Thermostat_OperatingStateGet:
-                    attributes = StateAttributes;
-                    break;
-                case ZigBee.Commands.Thermostat_ModeGet:
-                case ZigBee.Commands.Thermostat_ModeSet:
-                    attributes = new[] { T.ATTR_SYSTEMMODE };
-                    if (command == ZigBee.Commands.Thermostat_ModeSet)
-                    {
-                        switch (request.GetOption(0))
-                        {
-                            case "Off": write = (byte)0; break;
-                            case "Auto": write = (byte)1; break;
-                            case "Heat": write = (byte)4; break;
-                            default: return new ResponseStatus(Status.Error, "Expected Off, Heat or Auto.");
-                        }
-                    }
-                    break;
+                case ZigBee.Commands.Basic_Get: attributes = SnapshotAttributes; break;
+                case ZigBee.Commands.Thermostat_OperatingStateGet: attributes = StateAttributes; break;
+                case ZigBee.Commands.Thermostat_ModeGet: attributes = new[] { T.ATTR_SYSTEMMODE }; break;
                 case ZigBee.Commands.Thermostat_SetPointGet:
-                case ZigBee.Commands.Thermostat_SetPointSet:
                     if (request.GetOption(0) != "Heating")
                         return new ResponseStatus(Status.Error, "Expected Heating setpoint.");
                     attributes = new[] { T.ATTR_OCCUPIEDHEATINGSETPOINT };
-                    if (command == ZigBee.Commands.Thermostat_SetPointSet)
-                    {
-                        if (!decimal.TryParse(request.GetOption(1), NumberStyles.Float, CultureInfo.InvariantCulture,
-                                out decimal celsius) || celsius < -273.15m || celsius > 327.67m)
-                            return new ResponseStatus(Status.Error, "Invalid heating setpoint in degrees Celsius.");
-                        write = (short)Math.Round(celsius * 100m, MidpointRounding.AwayFromZero);
-                    }
                     break;
                 default: return new ResponseStatus(Status.Error, "Unsupported thermostat command.");
             }
@@ -146,27 +192,6 @@ namespace MIG.Interfaces.HomeAutomation
             await requests.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (write != null)
-                {
-                    var ack = await cluster.GetAttribute(attributes[0]).WriteValue(write).ConfigureAwait(false);
-                    if (!(ack?.Response is WriteAttributesResponse response) || response.Records == null ||
-                        response.Records.Count == 0)
-                        return new ResponseStatus(Status.Error, "Thermostat attribute write was not acknowledged.");
-                    var failure = response.Records.FirstOrDefault(r => r.Status != 0);
-                    string writable = command == ZigBee.Commands.Thermostat_ModeSet ? "ModeWritable" : "HeatingSetPointWritable";
-                    if (failure != null)
-                    {
-                        if (failure.Status == 0x88 || failure.Status == 0x86) // Read-only or unsupported attribute.
-                            ControlSupport(writable, false);
-                        else if (failure.Status == 0x87 && command == ZigBee.Commands.Thermostat_ModeSet)
-                            ControlSupport("Mode." + request.GetOption(0), false);
-                        return new ResponseStatus(Status.Error,
-                            $"Thermostat rejected attribute 0x{failure.AttributeIdentifier:X4} (ZCL 0x{failure.Status:X2}).");
-                    }
-                    ControlSupport(writable, true);
-                    if (command == ZigBee.Commands.Thermostat_ModeSet)
-                        ControlSupport("Mode." + request.GetOption(0), true);
-                }
                 Dictionary<ushort, int> before;
                 lock (revisions) before = new Dictionary<ushort, int>(revisions);
                 var reply = await cluster.ReadAttributes(attributes.ToList()).ConfigureAwait(false);
@@ -185,7 +210,7 @@ namespace MIG.Interfaces.HomeAutomation
                     }
                 }
                 return received ? new ResponseStatus(Status.Ok) : new ResponseStatus(Status.Error,
-                    write == null ? "No thermostat value available." : "Write acknowledged, thermostat readback unavailable.");
+                    "No thermostat value available.");
             }
             catch (Exception e) { return new ResponseStatus(Status.Error, e.Message); }
             finally { requests.Release(); }

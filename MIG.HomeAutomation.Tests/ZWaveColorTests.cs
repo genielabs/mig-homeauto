@@ -313,7 +313,7 @@ public class ZWaveColorTests
     }
 
     [Test]
-    public void SameBrightnessSendsOnlyColorAndReadsItBack()
+    public void SameBrightnessSendsOnlyColorAndPublishesImmediately()
     {
         using var controller = new TestController();
         var node = AddLight(controller);
@@ -324,14 +324,14 @@ public class ZWaveColorTests
         driver.Reports.Clear();
 
         Assert.That(SetHsb(driver, "0.5,1,0.42").Status.ToString(), Is.EqualTo("Ok"));
-        Assert.That(Payloads(node), Is.EqualTo(new[] { "330505020003FF04FF0000010000", "330302", "330303", "330304" }));
-        Assert.That(driver.Reports, Is.Empty);
+        Assert.That(Payloads(node), Is.EqualTo(new[] { "330505020003FF04FF0000010000" }));
+        Assert.That(driver.Reports, Is.EqualTo(new[] { ("Status.ColorHsb", (object)"0.5,1,0.42") }));
     }
 
-    [TestCase(GenericType.SwitchMultilevel, "26032A", "1,1,0.75", "26014B", "2602")]
-    [TestCase(GenericType.SwitchBinary, "250300", "1,1,0.75", "2501FF", "2502")]
+    [TestCase(GenericType.SwitchMultilevel, "26032A", "1,1,0.75", "26014B", "0.75")]
+    [TestCase(GenericType.SwitchBinary, "250300", "1,1,0.75", "2501FF", "1")]
     public void ChangingBrightnessSendsAnIndependentLevelCommand(GenericType genericType, string lastLevel,
-        string hsb, string levelSet, string levelGet)
+        string hsb, string levelSet, string expectedLevel)
     {
         using var controller = new TestController();
         var node = AddLight(controller, genericType: genericType);
@@ -342,7 +342,102 @@ public class ZWaveColorTests
         driver.Reports.Clear();
 
         Assert.That(SetHsb(driver, hsb).Status.ToString(), Is.EqualTo("Ok"));
-        Assert.That(Payloads(node), Is.EqualTo(new[] { "33050302FF0300040000", levelSet, levelGet, "330302", "330303", "330304" }));
+        Assert.That(Payloads(node), Is.EqualTo(new[] { "33050302FF0300040000", levelSet }));
+        Assert.That(driver.Reports, Is.EqualTo(new[] {
+            ("Status.Level", (object)expectedLevel), ("Status.ColorHsb", (object)hsb)
+        }));
+    }
+
+    [Test]
+    public void RapidColorsPreserveBrightnessAndToggleWithoutAnyReport()
+    {
+        using var controller = new TestController();
+        var node = AddLight(controller);
+        var driver = new TestDriver(controller);
+        Receive(controller, node, "33021C");
+        Commands(node).Clear();
+        SetHsb(driver, "0,1,0.42");
+        SetHsb(driver, "0.5,1,0.42");
+        SetHsb(driver, "0.25,1,0.42");
+        Assert.That(driver.Reports.Select(e => e.Value), Is.EqualTo(new[] {
+            "0.42", "0,1,0.42", "0.5,1,0.42", "0.25,1,0.42"
+        }));
+        Assert.That(Payloads(node).Select(p => p[..4]), Is.EqualTo(new[] { "3305", "2601", "3305", "3305" }));
+        driver.Reports.Clear();
+        Control(driver, "Control.Toggle");
+        Control(driver, "Control.Toggle");
+        Assert.That(driver.Reports.Select(e => e.Value), Is.EqualTo(new[] { "0", "0.42" }));
+    }
+
+    [Test]
+    public void MatchingReportsDoNotRequantizeColorButDifferentReportsCorrectIt()
+    {
+        using var controller = new TestController();
+        var node = AddLight(controller);
+        var driver = new TestDriver(controller);
+        Receive(controller, node, "33021C");
+        Commands(node).Clear();
+        SetHsb(driver, "0.25,1,0.42");
+        Assert.That(driver.Reports.Last().Value, Is.EqualTo("0.25,1,0.42"));
+        var rgb = Commands(node).First().message;
+        driver.Reports.Clear();
+        for (int i = 3; i < 9; i += 2)
+            Receive(controller, node, $"3304{rgb[i]:X2}{rgb[i + 1]:X2}");
+        Assert.That(driver.Reports, Is.Empty);
+        Receive(controller, node, "33040200");
+        Assert.That(driver.Reports.Last().Value, Is.EqualTo("0.333333,1,0.42"));
+        Receive(controller, node, "260332");
+        Assert.That(driver.Reports.Last(e => e.Path == "Status.ColorHsb").Value, Is.EqualTo("0.333333,1,0.5"));
+        Assert.That(Payloads(node).Length, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async System.Threading.Tasks.Task TransitionPublishesBeforeFadeAndNeverSchedulesReads()
+    {
+        using var controller = new TestController();
+        var node = AddLight(controller);
+        var driver = new TestDriver(controller);
+        Receive(controller, node, "33021C");
+        Commands(node).Clear();
+        SetHsb(driver, "0,1,1,1");
+        Assert.That(driver.Reports.Last().Value, Is.EqualTo("0,1,1"));
+        Receive(controller, node, "2603196301");
+        Assert.That(driver.Reports.Last(e => e.Path == "Status.Level").Value, Is.EqualTo("0.25"));
+        Receive(controller, node, "2603636300");
+        await System.Threading.Tasks.Task.Delay(1200);
+        Assert.That(Payloads(node), Is.EqualTo(new[] { "33050302FF0300040001", "260163" }));
+        Assert.That(driver.Reports.Count(e => e.Path == "Status.ColorHsb"), Is.EqualTo(1));
+    }
+
+    [Test]
+    public void ZeroBrightnessKeepsColorAndRemembersPreviousLevel()
+    {
+        using var controller = new TestController();
+        var node = AddLight(controller);
+        var driver = new TestDriver(controller);
+        Receive(controller, node, "33021C");
+        Receive(controller, node, "26032A");
+        Commands(node).Clear();
+        SetHsb(driver, "0.5,1,0");
+        Assert.That(driver.Reports.Last().Value, Is.EqualTo("0.5,1,0"));
+        Control(driver, "Control.Toggle");
+        Assert.That(driver.Reports.Last(), Is.EqualTo(("Status.Level", "0.42")));
+        Assert.That(Payloads(node), Is.EqualTo(new[] { "330503020003FF04FF00", "260100", "2601FF" }));
+    }
+
+    [Test]
+    public void MissingCapabilitiesRequestDiscoveryWithoutPublishingAnInventedColor()
+    {
+        using var controller = new TestController();
+        var node = AddLight(controller);
+        var driver = new TestDriver(controller);
+        Assert.That(SetHsb(driver, "0,1,1").Status.ToString(), Is.EqualTo("Error"));
+        Assert.That(Payloads(node), Is.EqualTo(new[] { "3301" }));
+        Assert.That(driver.Reports, Is.Empty);
+        Commands(node).Clear();
+        Receive(controller, node, "330203");
+        Assert.That(SetHsb(driver, "0,1,1").Status.ToString(), Is.EqualTo("Error"));
+        Assert.That(Payloads(node), Is.Empty);
         Assert.That(driver.Reports, Is.Empty);
     }
 

@@ -107,23 +107,26 @@ public class ZigBeeThermostatTests
         Assert.That(driver.Values["Thermostat.SetPoint.Heating"], Is.EqualTo(21.50));
     }
 
-    [TestCase("Thermostat.ModeSet/Heat", "021C003004", "001C00", "011C00003004", "Thermostat.Mode", "Heat")]
-    [TestCase("Thermostat.ModeSet/Off", "021C003000", "001C00", "011C00003000", "Thermostat.Mode", "Off")]
-    public async Task ModeWritesUseWidgetValues(string path, string write, string read, string value, string field, string expected)
+    [TestCase("Thermostat.ModeSet/Heat", "021C003004", "Thermostat.Mode", "Heat")]
+    [TestCase("Thermostat.ModeSet/Off", "021C003000", "Thermostat.Mode", "Off")]
+    public async Task ModeWritesUseWidgetValues(string path, string write, string field, string expected)
     {
         var pending = Command(path);
-        Answer(Next(write), "0400");
-        Answer(Next(read), value);
-        Assert.That((await pending).Status, Is.EqualTo(Status.Ok));
+        Assert.That((await pending.WaitAsync(TimeSpan.FromSeconds(2))).Status, Is.EqualTo(Status.Ok));
         Assert.That(driver.Values[field], Is.EqualTo(expected));
+        Answer(Next(write), "0400");
+        Assert.That(radio.Frames.TryTake(out _, 150), Is.False);
     }
 
     [Test]
-    public async Task SetpointWritesSignedHundredthsAndReadsBackActualValue()
+    public async Task SetpointWritesSignedHundredthsAndAcceptsRoundedReport()
     {
         var pending = Command("Thermostat.SetPointSet/Heating/21.75");
+        Assert.That((await pending.WaitAsync(TimeSpan.FromSeconds(2))).Status, Is.EqualTo(Status.Ok));
+        Assert.That(driver.Values["Thermostat.SetPoint.Heating"], Is.EqualTo(21.75));
+        Report(2, "1200296608");
         Answer(Next("021200297F08"), "0400");
-        Answer(Next("001200"), "01120000296608"); // device rounded to 21.5
+        Assert.That(radio.Frames.TryTake(out _, 150), Is.False);
         Assert.That((await pending).Status, Is.EqualTo(Status.Ok));
         Assert.That(driver.Values["Thermostat.SetPoint.Heating"], Is.EqualTo(21.5));
     }
@@ -171,19 +174,21 @@ public class ZigBeeThermostatTests
         Report(2, "1200296608");
         var pending = Command("Thermostat.SetPointSet/Heating/21.75");
         Answer(Next("021200297F08"), "04881200");
-        Assert.That((await pending).Status, Is.EqualTo(Status.Error));
-        Assert.That(driver.Values["ZigBeeNode.Thermostat.HeatingSetPointWritable"], Is.EqualTo("0"));
+        Assert.That((await pending).Status, Is.EqualTo(Status.Ok));
+        Assert.That(() => driver.Values.TryGetValue("ZigBeeNode.Thermostat.HeatingSetPointWritable", out var v) ? v : null,
+            Is.EqualTo("0").After(2000, 10));
         Assert.That(driver.Values["Thermostat.SetPoint.Heating"], Is.EqualTo(21.5));
     }
 
     [Test]
-    public async Task RejectedWriteReturnsErrorWithoutChangingMode()
+    public async Task RejectedWriteRestoresLastReportedMode()
     {
         Report(2, "1C003004");
         var pending = Command("Thermostat.ModeSet/Auto");
         Answer(Next("021C003001"), "04871C00");
-        Assert.That((await pending).Status, Is.EqualTo(Status.Error));
-        Assert.That(driver.Values["ZigBeeNode.Thermostat.Mode.Auto"], Is.EqualTo("0"));
+        Assert.That((await pending).Status, Is.EqualTo(Status.Ok));
+        Assert.That(() => driver.Values.TryGetValue("ZigBeeNode.Thermostat.Mode.Auto", out var v) ? v : null,
+            Is.EqualTo("0").After(2000, 10));
         Assert.That(driver.Values["ZigBeeNode.Thermostat.Mode.Heat"], Is.EqualTo("1"));
         Assert.That(driver.Values["Thermostat.Mode"], Is.EqualTo("Heat"));
     }

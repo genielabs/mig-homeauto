@@ -22,7 +22,7 @@ namespace MIG.Interfaces.HomeAutomation
         private double? powerTarget, lastPowerSample;
         private readonly Stopwatch timeSincePowerProgress = new Stopwatch();
         private string publishedColor;
-        private int controlRevision;
+        private (double Hue, double Saturation)? selectedColor;
 
         internal bool HasRgb
         {
@@ -131,7 +131,10 @@ namespace MIG.Interfaces.HomeAutomation
         {
             lock (sync)
             {
+                if (channels.TryGetValue(report.Component, out byte previous) && previous == report.CurrentValue) return;
                 channels[report.Component] = report.CurrentValue;
+                if (report.Component == ColorComponent.Red || report.Component == ColorComponent.Green ||
+                    report.Component == ColorComponent.Blue) selectedColor = null;
                 Publish(publish);
             }
         }
@@ -143,7 +146,8 @@ namespace MIG.Interfaces.HomeAutomation
                 !channels.TryGetValue(ColorComponent.Green, out byte green) ||
                 !channels.TryGetValue(ColorComponent.Blue, out byte blue)) return;
 
-            var (hue, saturation) = ColorHelper.HueSaturation(red, green, blue);
+            // Keep the requested H/S through byte rounding until a device reports different RGB.
+            var (hue, saturation) = selectedColor ?? ColorHelper.HueSaturation(red, green, blue);
             string hsb = ColorHelper.FormatHsb(hue, saturation, colorBrightness.Value);
             if (hsb == publishedColor) return;
             publishedColor = hsb;
@@ -169,19 +173,21 @@ namespace MIG.Interfaces.HomeAutomation
             return values;
         }
 
-        internal int BeginControl(double brightness)
+        internal void SetColor(Dictionary<ColorComponent, byte> values, double hue, double saturation,
+            double brightness, double effectiveLevel, Action<bool> send, Action<string> publish)
         {
+            // Serialize submission and prediction for this endpoint only. No radio reply is awaited.
             lock (sync)
             {
+                send(levelInTransition || level != effectiveLevel);
+                foreach (var channel in values) channels[channel.Key] = channel.Value;
+                selectedColor = (hue, saturation);
                 powerTarget = null;
+                level = effectiveLevel;
+                levelInTransition = false;
                 colorBrightness = brightness;
-                return ++controlRevision;
+                Publish(publish);
             }
-        }
-
-        internal bool IsCurrent(int revision)
-        {
-            lock (sync) return controlRevision == revision;
         }
 
         internal static bool TryParse(string value, out double hue, out double saturation, out double brightness, out byte duration)
